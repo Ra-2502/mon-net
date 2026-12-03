@@ -341,3 +341,200 @@ def test_baseline_promote_metadata(tmp_path):
     loaded = baseline_mod.load_baseline(data_dir)
     assert loaded["devices"][0]["key"] == "aa:bb:cc:dd:ee:01"
     assert os.path.exists(baseline_mod.baseline_path(data_dir))
+
+
+# --- OTLP export --------------------------------------------------------------
+
+def test_otlp_export_logs_and_metrics(tmp_path):
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from netwatch.otel import OTLPExporter
+
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            received.append((self.path, _json.loads(self.rfile.read(length))))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, fmt, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        exporter = OTLPExporter({
+            "otel": {"enabled": True, "endpoint": "http://127.0.0.1:%d" % server.server_port}
+        })
+        ok = exporter.export_logs([{
+            "event": "port_opened", "severity": "high",
+            "device": {"mac": "aa:bb:cc:dd:ee:01", "ip": "192.168.1.1"},
+            "details": {"port": 22}, "scan_id": "s1", "timestamp": "2024-01-01T00:00:00Z",
+        }])
+        assert ok
+        path, payload = received[0]
+        assert path == "/v1/logs"
+        record = payload["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+        assert record["severityNumber"] == 17
+        assert record["severityText"] == "ERROR"
+        attr_keys = {a["key"] for a in record["attributes"]}
+        assert "netwatch.event" in attr_keys and "netwatch.device.mac" in attr_keys
+
+        assert exporter.export_metrics([("netwatch_devices_total", 3, None)])
+        assert received[-1][0] == "/v1/metrics"
+        metric = received[-1][1]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]
+        assert metric["name"] == "netwatch_devices_total"
+        assert metric["gauge"]["dataPoints"][0]["asDouble"] == 3.0
+    finally:
+        server.shutdown()
+
+
+def test_otlp_disabled_and_fail_quiet(tmp_path):
+    from netwatch.otel import OTLPExporter
+
+    off = OTLPExporter({"otel": {"enabled": False}})
+    assert off.export_logs([{"event": "new_device", "severity": "low", "device": {}, "details": {}}]) is False
+    broken = OTLPExporter({"otel": {"enabled": True, "endpoint": "http://127.0.0.1:1", "timeout_seconds": 1}})
+    assert broken.export_logs([{"event": "new_device", "severity": "low", "device": {}, "details": {}}]) is False
+
+
+# --- DNS / DHCP sniffing ------------------------------------------------------
+
+def _udp4_frame(src_mac, dst_mac, src_ip, dst_ip, sport, dport, payload):
+    import socket as pysocket
+    import struct
+
+    eth = bytes.fromhex(dst_mac.replace(":", "")) + bytes.fromhex(src_mac.replace(":", "")) + struct.pack(">H", 0x0800)
+    udp = struct.pack(">HHHH", sport, dport, 8 + len(payload), 0) + payload
+    ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64, 17, 0,
+                     pysocket.inet_aton(src_ip), pysocket.inet_aton(dst_ip))
+    return eth + ip + udp
+
+
+def _dns_query(name, qtype=1):
+    import struct
+
+    q = b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\x00" + struct.pack(">HH", qtype, 1)
+    return struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + q
+
+
+def _dns_response(name, rcode=0, qtype=1):
+    import struct
+
+    q = b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\x00" + struct.pack(">HH", qtype, 1)
+    return struct.pack(">HHHHHH", 0x1234, 0x8180 | rcode, 1, 0, 0, 0) + q
+
+
+def _dhcp_packet(msg_type, chaddr_mac, server_id=None, requested_ip="192.168.1.50", siaddr="0.0.0.0"):
+    import socket as pysocket
+    import struct
+
+    mac = bytes.fromhex(chaddr_mac.replace(":", ""))
+    bootp = struct.pack(">BBBBIHH", 1, 1, 6, 0, 0x12345678, 0, 0)
+    bootp += pysocket.inet_aton("0.0.0.0") + pysocket.inet_aton("0.0.0.0")
+    bootp += pysocket.inet_aton(siaddr) + pysocket.inet_aton("0.0.0.0")
+    bootp += mac + b"\x00" * 10 + b"\x00" * 64 + b"\x00" * 128 + b"\x63\x82\x53\x63"
+    opts = bytes([53, 1, msg_type])
+    if server_id:
+        opts += bytes([54, 4]) + pysocket.inet_aton(server_id)
+    opts += bytes([50, 4]) + pysocket.inet_aton(requested_ip) + bytes([255])
+    return bootp + opts
+
+
+def _monitor(tmp_path, allowed=("192.168.1.1",)):
+    from netwatch import sniff as sniff_mod
+
+    config = {
+        "data_dir": str(tmp_path),
+        "max_log_events": 1000,
+        "sniff": {"allowed_dhcp_servers": list(allowed), "window_seconds": 300},
+    }
+    return sniff_mod.DNSDHCPMonitor(config, log_path=str(tmp_path / "change_log.jsonl"))
+
+
+def test_parse_dns_query_and_response():
+    from netwatch import sniff as sniff_mod
+
+    query = sniff_mod.parse_dns(_dns_query("www.example.com"))
+    assert query["qr"] == 0 and query["qname"] == "www.example.com" and query["qtype"] == 1
+    response = sniff_mod.parse_dns(_dns_response("www.example.com", rcode=3))
+    assert response["qr"] == 1 and response["rcode"] == 3
+
+
+def test_shannon_entropy_ordering():
+    from netwatch import sniff as sniff_mod
+
+    assert sniff_mod.shannon_entropy("aaaaaaaa") < sniff_mod.shannon_entropy("a7f3b9c2e1")
+
+
+def test_dns_tunnel_suspected(tmp_path):
+    monitor = _monitor(tmp_path)
+    label = "a7f3b9c2e1d4f8a6b5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7"
+    for i in range(60):
+        frame = _udp4_frame(
+            "aa:bb:cc:00:00:05", "aa:bb:cc:00:00:01",
+            "10.0.0.5", "192.168.1.1", 40000, 53,
+            _dns_query("%s.b%02d.evil.com" % (label, i), qtype=16),
+        )
+        monitor.handle_frame(frame)
+    events, stats = monitor.evaluate(flush=True)
+    tunnels = [e for e in events if e["event"] == "dns_tunnel_suspected"]
+    assert len(tunnels) == 1
+    details = tunnels[0]["details"]
+    assert details["score"] >= 60
+    assert details["device" if False else "parent_domain"].endswith("evil.com")
+    assert "long_labels" in " ".join(details["reasons"])
+    assert stats["dns"]["queries"] == 60
+    assert stats["dns"]["txt"] == 60
+
+
+def test_dns_normal_traffic_not_flagged(tmp_path):
+    monitor = _monitor(tmp_path)
+    for i in range(15):
+        frame = _udp4_frame(
+            "aa:bb:cc:00:00:06", "aa:bb:cc:00:00:01",
+            "10.0.0.6", "192.168.1.1", 40001, 53,
+            _dns_query("host%d.example.com" % i),
+        )
+        monitor.handle_frame(frame)
+    events, stats = monitor.evaluate(flush=True)
+    assert not [e for e in events if e["event"] == "dns_tunnel_suspected"]
+    assert stats["dns"]["queries"] == 15
+    assert stats["dns"]["nxdomain_ratio"] == 0
+
+
+def test_dhcp_rogue_server_and_new_client(tmp_path):
+    monitor = _monitor(tmp_path)
+    monitor.handle_frame(_udp4_frame(
+        "aa:bb:cc:00:00:09", "ff:ff:ff:ff:ff:ff",
+        "0.0.0.0", "255.255.255.255", 68, 67,
+        _dhcp_packet(1, "aa:bb:cc:00:00:09"),
+    ))
+    frame = _udp4_frame(
+        "0a:09:09:09:09:09", "ff:ff:ff:ff:ff:ff",
+        "10.9.9.9", "192.168.1.255", 67, 68,
+        _dhcp_packet(5, "aa:bb:cc:00:00:09", server_id="10.9.9.9"),
+    )
+    monitor.handle_frame(frame)
+    events, stats = monitor.evaluate(flush=True)
+    assert any(e["event"] == "dhcp_rogue_server" and e["details"]["server_id"] == "10.9.9.9" for e in events)
+    assert any(e["event"] == "dhcp_new_client" and e["device"]["mac"] == "aa:bb:cc:00:00:09" for e in events)
+    monitor.persist(stats)
+    assert (tmp_path / "dhcp_leases.json").exists()
+
+
+def test_dhcp_allowed_server_not_rogue(tmp_path):
+    monitor = _monitor(tmp_path)
+    frame = _udp4_frame(
+        "0a:0b:0c:0d:0e:0f", "ff:ff:ff:ff:ff:ff",
+        "192.168.1.1", "192.168.1.255", 67, 68,
+        _dhcp_packet(5, "aa:bb:cc:00:00:10", server_id="192.168.1.1"),
+    )
+    monitor.handle_frame(frame)
+    events, stats = monitor.evaluate(flush=True)
+    assert not [e for e in events if e["event"] == "dhcp_rogue_server"]
+    assert stats["dhcp"]["acks"] == 1

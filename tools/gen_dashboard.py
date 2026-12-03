@@ -200,6 +200,50 @@ r5 = [
 ]
 panels.append(row(pid := pid + 1, "Change Log", 24, r5))
 
+# Row 6 - DNS & DHCP Security (netwatch sniff; metrics from data/netwatch_dns.prom)
+r6 = [
+    panel(pid := pid + 1, "stat", "Rogue DHCP servers", 0, 32, 6, 4,
+          [target("netwatch_dhcp_rogue_servers", "A")], unit="short",
+          desc="Cumulative rogue DHCP servers detected by netwatch sniff (config: sniff.allowed_dhcp_servers).",
+          options=stat_options()),
+    panel(pid := pid + 1, "stat", "DNS NXDOMAIN ratio", 6, 32, 6, 4,
+          [target("netwatch_dns_nxdomain_ratio", "A")], unit="percentunit",
+          desc="Share of DNS responses that were NXDOMAIN in the last sniff window. Sustained high ratios can indicate tunneling or malware.",
+          options=stat_options()),
+    panel(pid := pid + 1, "timeseries", "DNS queries (per window)", 12, 32, 6, 4,
+          [target("netwatch_dns_queries_total", "A", "queries"),
+           target("netwatch_dns_txt_queries_total", "B", "TXT")],
+          unit="short",
+          desc="DNS query volume from the last sniff window. TXT volume spikes are a classic tunneling signal."),
+    panel(pid := pid + 1, "stat", "Known DHCP clients", 18, 32, 6, 4,
+          [target("netwatch_dhcp_clients", "A")], unit="short",
+          desc="MAC addresses seen in DHCP DISCOVER/REQUEST (persisted in data/dhcp_leases.json).",
+          options=stat_options()),
+    panel(pid := pid + 1, "table", "Top DNS clients (last window)", 0, 36, 12, 6,
+          [{
+              "datasource": INF,
+              "queryType": "json",
+              "source": "url",
+              "url": "http://127.0.0.1:9876/dns.json",
+              "format": "table",
+              "root_selector": "dns_clients",
+              "refId": "A",
+          }],
+          desc="Per-client DNS stats from data/dns.json, served by `netwatch serve`. High unique-domain counts with long labels are tunneling indicators."),
+    panel(pid := pid + 1, "table", "DNS tunnel suspects (latest events)", 12, 36, 12, 6,
+          [{
+              "datasource": INF,
+              "queryType": "json",
+              "source": "url",
+              "url": "http://127.0.0.1:9876/events.json",
+              "format": "table",
+              "root_selector": "",
+              "refId": "A",
+          }],
+          desc="Latest scan/sniff events; filter Event = dns_tunnel_suspected for tunneling alarms."),
+]
+panels.append(row(pid := pid + 1, "DNS & DHCP Security", 32, r6))
+
 dashboard = {
     "uid": "netwatch-change",
     "title": "NetWatch - Network Change Monitor",

@@ -27,6 +27,31 @@ DEFAULTS = {
         "host_recovered": "low",
     },
     "host_down_after_checks": 2,
+    "otel": {
+        "enabled": False,
+        "endpoint": "http://127.0.0.1:4318",
+        "service_name": "netwatch",
+        "timeout_seconds": 5,
+        "headers": {}
+    },
+    "sniff": {
+        "enabled": True,
+        "interface": "eth0",
+        "promiscuous": True,
+        "duration_seconds": 0,
+        "window_seconds": 300,
+        "allowed_dhcp_servers": [],
+        "metrics_path": "netwatch_dns.prom",
+        "dns_tunnel": {
+            "min_score": 60,
+            "label_length_threshold": 45,
+            "entropy_threshold": 3.5,
+            "unique_subdomains": 50,
+            "txt_queries": 20,
+            "nxdomain_ratio": 0.5,
+            "min_queries": 10
+        }
+    },
     "report": {
         "enabled": True,
         "path": "report.md",

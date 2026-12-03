@@ -5,7 +5,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ALLOWED_FILES = ("events.json", "changelog.json", "latest.json")
+ALLOWED_FILES = ("events.json", "changelog.json", "latest.json", "dns.json")
 
 
 class NetWatchHandler(BaseHTTPRequestHandler):

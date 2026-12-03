@@ -71,6 +71,14 @@ def build_parser():
     p_serve = sub.add_parser("serve", help="Serve events/changelog/latest JSON on loopback.")
     _add_config_arg(p_serve)
 
+    p_sniff = sub.add_parser("sniff", help="Passive DNS/DHCP monitor (Linux, root) with DNS-tunnel detection.")
+    _add_config_arg(p_sniff)
+    p_sniff.add_argument("--interface", default=None, help="Capture interface (default: config sniff.interface).")
+    p_sniff.add_argument(
+        "--duration", type=int, default=None,
+        help="Seconds to capture (default: config sniff.duration_seconds, 0 = until Ctrl+C).",
+    )
+
     return parser
 
 
@@ -143,6 +151,13 @@ def cmd_scan(args, config):
         unresolved_old=unresolved_old,
     )
     report_path = report_mod.write_report(config, snapshot_dict, scan_events)
+
+    from . import otel
+
+    try:
+        otel.export_scan(config, snapshot_dict, scan_events, duration, drift)
+    except Exception as exc:
+        print("otel export failed: %s" % exc, file=sys.stderr)
 
     summary = diff.summarize(snapshot_dict)
     print("scan_id:   %s" % snapshot_dict["scan_id"])
@@ -271,6 +286,16 @@ def cmd_serve(args, config):
     return 0
 
 
+def cmd_sniff(args, config):
+    from . import sniff as sniff_mod
+
+    if args.interface:
+        config.setdefault("sniff", {})["interface"] = args.interface
+    windows = sniff_mod.run_sniffer(config, duration_seconds=args.duration)
+    print("sniff finished: %d window(s) flushed" % windows)
+    return 0
+
+
 COMMANDS = {
     "scan": cmd_scan,
     "diff": cmd_diff,
@@ -278,6 +303,7 @@ COMMANDS = {
     "log": cmd_log,
     "report": cmd_report,
     "serve": cmd_serve,
+    "sniff": cmd_sniff,
 }
 
 

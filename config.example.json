@@ -5,7 +5,12 @@
     "nmap_binary": "nmap",
     "discovery_args": "-sn",
     "port_scan_args": "-Pn -n -sT",
-    "ports": [22, 80, 443, 8080],
+    "ports": [
+      22,
+      80,
+      443,
+      8080
+    ],
     "timeout_seconds": 600
   },
   "device_type_overrides": {
@@ -27,7 +32,11 @@
     "port_closed": "low",
     "new_service": "high",
     "host_down": "medium",
-    "host_recovered": "low"
+    "host_recovered": "low",
+    "dns_tunnel_suspected": "high",
+    "dns_nxdomain_surge": "medium",
+    "dhcp_rogue_server": "high",
+    "dhcp_new_client": "low"
   },
   "host_down_after_checks": 2,
   "report": {
@@ -42,5 +51,32 @@
     "host": "127.0.0.1",
     "port": 9876
   },
-  "max_log_events": 5000
+  "max_log_events": 5000,
+  "otel": {
+    "enabled": false,
+    "endpoint": "http://127.0.0.1:4318",
+    "service_name": "netwatch",
+    "timeout_seconds": 5,
+    "headers": {}
+  },
+  "sniff": {
+    "enabled": true,
+    "interface": "eth0",
+    "promiscuous": true,
+    "duration_seconds": 0,
+    "window_seconds": 300,
+    "allowed_dhcp_servers": [
+      "192.168.1.1"
+    ],
+    "metrics_path": "netwatch_dns.prom",
+    "dns_tunnel": {
+      "min_score": 60,
+      "label_length_threshold": 45,
+      "entropy_threshold": 3.5,
+      "unique_subdomains": 50,
+      "txt_queries": 20,
+      "nxdomain_ratio": 0.5,
+      "min_queries": 10
+    }
+  }
 }

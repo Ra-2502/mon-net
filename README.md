@@ -65,7 +65,8 @@ Once a baseline exists, subsequent `netwatch scan` runs diff against it and log 
 | `netwatch log authorize EVENT_ID --authorized yes --note "my laptop"` | Authorize an event |
 | `netwatch log authorize EVENT_ID --authorized no --note "unexpected"` | Reject it |
 | `netwatch report` | Regenerate `data/report.md` from the latest snapshot |
-| `netwatch serve` | Serve `events.json`, `changelog.json`, `latest.json` on 127.0.0.1:9876 |
+| `netwatch serve` | Serve `events.json`, `changelog.json`, `latest.json`, `dns.json` on 127.0.0.1:9876 |
+| `netwatch sniff [--interface IF] [--duration S]` | Passive DNS/DHCP monitor with DNS-tunneling detection (Linux, root) |
 
 ## Data layout (`data/`, git-ignored)
 
@@ -79,6 +80,9 @@ Once a baseline exists, subsequent `netwatch scan` runs diff against it and log 
 | `data/netwatch.prom` | Prometheus textfile metrics |
 | `data/events.json`, `data/changelog.json`, `data/latest.json` | Grafana-friendly JSON, served by `netwatch serve` |
 | `data/last_scan.txt` | Scan id of the most recent scan |
+| `data/dns.json` | DNS/DHCP stats from the last sniff window (served by `netwatch serve`) |
+| `data/netwatch_dns.prom` | DNS/DHCP Prometheus metrics from the sniffer |
+| `data/dhcp_leases.json` | MAC → IP/hostname/server map learned from DHCP |
 
 All JSON writes are atomic (`tempfile` + `os.replace`), so a crash mid-scan never
 corrupts the baseline or the log.
@@ -95,6 +99,10 @@ corrupts the baseline or the log.
 | `new_service` | high | Same port now answering with a different service |
 | `host_down` | medium | Device missed for N consecutive scans (`host_down_after_checks`, default 2) |
 | `host_recovered` | low | Previously-down device seen again |
+| `dns_tunnel_suspected` | high | DNS traffic matching tunneling heuristics (score >= `sniff.dns_tunnel.min_score`) |
+| `dns_nxdomain_surge` | medium | NXDOMAIN share of DNS responses above threshold |
+| `dhcp_rogue_server` | high | DHCP OFFER/ACK from a server not in `sniff.allowed_dhcp_servers` |
+| `dhcp_new_client` | low | MAC seen in DHCP DISCOVER/REQUEST for the first time |
 
 Change-log entries look like:
 
@@ -128,6 +136,75 @@ Importing the dashboard:
 3. Grafana → Dashboards → Import → `grafana/netwatch-dashboard.json`, select your Prometheus and Infinity datasources for the `DS_PROMETHEUS` / `DS_INFINITY` variables.
 
 Dashboard rows: **Status Summary** (devices, ports, unresolved, scan age, devices-by-type), **Change Detection** (events by type with red/orange/yellow severities, drift %, baseline age, unresolved > 24h), **Network Health** (blackbox-exporter latency/probe success + DHCP pool gauge — *placeholder queries, adapt to your exporter*), **Traffic & Security** (bandwidth, top talkers, port-scan counter — *placeholders*), **Change Log** (Infinity tables reading `http://127.0.0.1:9876/events.json` and `/changelog.json`).
+
+## DNS & DHCP monitoring (`netwatch sniff`)
+
+`netwatch sniff` captures traffic passively on one interface (Linux `AF_PACKET`,
+**requires root/CAP_NET_RAW**) and watches DNS (UDP/53) and DHCP (UDP/67/68):
+
+```bash
+sudo netwatch sniff --interface eth0                # until Ctrl+C
+sudo netwatch sniff --interface eth0 --duration 3600
+```
+
+Every `window_seconds` (default 300) it flushes per-client statistics to
+`data/dns.json` + `data/netwatch_dns.prom`, appends events to the change log,
+and exports them via OTel. DNS-tunneling detection scores each client per
+window from these signals:
+
+| Signal | Points | Config key |
+| --- | --- | --- |
+| Longest DNS label >= threshold (default 45) | +30 | `label_length_threshold` |
+| Label entropy >= 3.5 (base32/hex-encoded data) | +25 | `entropy_threshold` |
+| >= 50 unique subdomains in one window | +20 | `unique_subdomains` |
+| >= 20 TXT queries in one window | +15 | `txt_queries` |
+| NXDOMAIN ratio >= 0.5 | +10 | `nxdomain_ratio` |
+| Qname length >= 100 | +10 | - |
+
+Score >= `min_score` (default 60) emits `dns_tunnel_suspected` (high) with the
+score, reasons, sample qname, and per-signal counts. DHCP checks:
+
+- `dhcp_rogue_server` (high): OFFER/ACK whose server identifier (option 54) is
+  not in `sniff.allowed_dhcp_servers`. Leave the list empty to run in
+  learn-only mode first, then pin your real DHCP server(s).
+- `dhcp_new_client` (low): MAC never seen before (persisted in
+  `data/dhcp_leases.json`).
+
+Caveats: encrypted DNS (DoH/DoT) is invisible to a passive sniffer — for real
+coverage, point clients at a local resolver (or block outbound UDP/53 except
+from it) so all plaintext DNS crosses one interface you can sniff. Tune
+thresholds iteratively: busy networks will need higher `unique_subdomains`
+and `txt_queries` values.
+
+## OpenTelemetry export
+
+Netwatch speaks **OTLP/HTTP JSON** with zero dependencies (no OTel SDK): change
+events become OTel log records (`netwatch.event`, `netwatch.device.*`
+attributes, severity mapped high→ERROR / medium→WARN / low→INFO), scan and
+sniff statistics become gauge metrics, and each scan emits a span.
+
+```json
+"otel": {
+  "enabled": true,
+  "endpoint": "http://127.0.0.1:4318",
+  "service_name": "netwatch",
+  "headers": {}
+}
+```
+
+No observability stack yet? The fastest all-in-one:
+
+```bash
+docker run --rm -p 3000:3000 -p 4317:4317 -p 4318:4318 grafana/otel-lgtm
+```
+
+That single container (Grafana + Loki + Tempo + Prometheus) accepts OTLP on
+4318 and gives you log views of every netwatch event, metric dashboards, and
+trace for each scan — then swap the endpoint for Grafana Cloud or your
+corporate collector later (use `headers` for ingestion auth).
+
+Exports are fail-quiet: an unreachable collector logs one stderr warning and
+monitoring continues.
 
 ## Scheduling
 
