@@ -1,0 +1,10 @@
+[Unit]
+Description=Run NetWatch scan every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+Persistent=true
+Unit=netwatch-scan.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,141 @@
+{
+  "network": "192.168.1.0/24",
+  "data_dir": "data",
+  "scan": {
+    "nmap_binary": "nmap",
+    "discovery_args": "-sn",
+    "port_scan_args": "-Pn -n -sT",
+    "ports": [
+      22,
+      80,
+      443,
+      8080
+    ],
+    "timeout_seconds": 600
+  },
+  "device_type_overrides": {
+    "aa:bb:cc:dd:ee:01": "router",
+    "192.168.1.10": "nas"
+  },
+  "mac_prefix_types": {
+    "00:1a:11": "google",
+    "b8:27:eb": "raspberry-pi",
+    "dc:a6:32": "raspberry-pi",
+    "00:1b:63": "apple",
+    "ac:de:48": "apple"
+  },
+  "severity": {
+    "new_device": "medium",
+    "device_gone": "medium",
+    "ip_changed": "medium",
+    "port_opened": "high",
+    "port_closed": "low",
+    "new_service": "high",
+    "host_down": "medium",
+    "host_recovered": "low",
+    "dns_tunnel_suspected": "high",
+    "dns_nxdomain_surge": "medium",
+    "dhcp_rogue_server": "high",
+    "dhcp_new_client": "low",
+    "snmp_device_down": "medium",
+    "snmp_device_recovered": "low",
+    "flow_port_scan_suspected": "high",
+    "flow_volume_spike": "medium",
+    "flow_new_exporter": "low",
+    "port_scan_suspected": "high",
+    "syn_flood_suspected": "high",
+    "aggressive_probe_suspected": "high",
+    "icmp_sweep_suspected": "medium",
+    "tls_cert_expiring": "medium",
+    "tls_cert_expired": "high",
+    "tls_cert_changed": "medium",
+    "tls_new_fingerprint": "low",
+    "agent_registered": "low",
+    "agent_down": "medium",
+    "agent_recovered": "low"
+  },
+  "host_down_after_checks": 2,
+  "report": {
+    "enabled": true,
+    "path": "report.md"
+  },
+  "metrics": {
+    "enabled": true,
+    "path": "netwatch.prom"
+  },
+  "serve": {
+    "host": "127.0.0.1",
+    "port": 9876
+  },
+  "max_log_events": 5000,
+  "otel": {
+    "enabled": false,
+    "endpoint": "http://127.0.0.1:4318",
+    "service_name": "netwatch",
+    "timeout_seconds": 5,
+    "headers": {}
+  },
+  "sniff": {
+    "enabled": true,
+    "interface": "eth0",
+    "promiscuous": true,
+    "duration_seconds": 0,
+    "window_seconds": 300,
+    "allowed_dhcp_servers": [
+      "192.168.1.1"
+    ],
+    "metrics_path": "netwatch_dns.prom",
+    "dns_tunnel": {
+      "min_score": 60,
+      "label_length_threshold": 45,
+      "entropy_threshold": 3.5,
+      "unique_subdomains": 50,
+      "txt_queries": 20,
+      "nxdomain_ratio": 0.5,
+      "min_queries": 10
+    },
+    "sec": {
+      "min_score": 60,
+      "scan_distinct_ports": 20,
+      "scan_distinct_hosts": 25,
+      "syn_flood_packets": 200,
+      "probe_packets": 10,
+      "icmp_sweep_hosts": 50
+    }
+  },
+  "snmp": {
+    "targets": [
+      {"host": "192.168.1.1", "community": "public"}
+    ],
+    "community": "public",
+    "timeout_seconds": 2.0,
+    "retries": 1,
+    "port": 161,
+    "metrics_path": "netwatch_snmp.prom"
+  },
+  "flow": {
+    "listen_host": "127.0.0.1",
+    "port": 2055,
+    "window_seconds": 300,
+    "duration_seconds": 0,
+    "metrics_path": "netwatch_flow.prom",
+    "thresholds": {
+      "scan_distinct_ports": 30,
+      "scan_points": 60,
+      "distinct_hosts": 25,
+      "volume_spike_factor": 5.0,
+      "min_windows": 3
+    }
+  },
+  "tls": {
+    "enabled": true,
+    "cert_warning_days": 30,
+    "timeout_seconds": 5.0
+  },
+  "agent": {
+    "token": "change-me",
+    "interval_seconds": 60,
+    "endpoint": "http://127.0.0.1:9876/agent/ingest",
+    "down_after_misses": 3
+  }
+}
