@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""One-off generator for grafana/netwatch-dashboard.json (run from repo root)."""
+import json
+
+PROM = {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}
+INF = {"type": "yesoreyeram-infinity-datasource", "uid": "${DS_INFINITY}"}
+
+
+def target(expr, ref, legend=None, instant=False):
+    t = {
+        "datasource": PROM,
+        "editorMode": "code",
+        "expr": expr,
+        "refId": ref,
+        "range": not instant,
+        "instant": instant,
+        "legendFormat": legend or "__auto",
+    }
+    return t
+
+
+def panel(pid, ptype, title, x, y, w, h, targets, unit=None, desc=None,
+          overrides=None, options=None, fieldConfig=None, grid=None):
+    p = {
+        "id": pid,
+        "type": ptype,
+        "title": title,
+        "description": desc or "",
+        "datasource": targets[0]["datasource"] if targets else PROM,
+        "gridPos": {"h": h, "w": w, "x": x, "y": y},
+        "targets": targets,
+        "fieldConfig": {
+            "defaults": {
+                "unit": unit,
+                "custom": (fieldConfig or {}),
+            },
+            "overrides": overrides or [],
+        },
+        "options": options if options is not None else {"legend": {"show": True}, "tooltip": {"mode": "multi"}},
+    }
+    if grid:
+        p["options"].update(grid)
+    return p
+
+
+def stat_options():
+    return {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
+        "textMode": "auto",
+        "wideLayout": True,
+    }
+
+
+def table_options():
+    return {
+        "showHeader": True,
+        "cellHeight": "sm",
+        "footer": {"show": False, "reducer": ["sum"], "countRows": False, "fields": ""},
+    }
+
+
+def row(pid, title, y, panels, collapse=False):
+    return {
+        "id": pid,
+        "type": "row",
+        "title": title,
+        "collapsed": collapse,
+        "gridPos": {"h": 1, "w": 24, "x": 0, "y": y},
+        "panels": panels,
+    }
+
+
+def event_color_override(name, color):
+    return {
+        "matcher": {"id": "byName", "options": name},
+        "properties": [
+            {"id": "color", "value": {"mode": "fixed", "fixedColor": color}},
+        ],
+    }
+
+
+panels = []
+pid = 1
+
+# Row 1 - Status Summary
+r1 = [
+    panel(pid := pid + 1, "stat", "Devices", 0, 1, 5, 4,
+          [target("netwatch_devices_total", "A", "devices")], unit="short", options=stat_options()),
+    panel(pid := pid + 1, "stat", "Open ports", 5, 1, 5, 4,
+          [target("netwatch_open_ports_total", "A", "ports")], unit="short", options=stat_options()),
+    panel(pid := pid + 1, "stat", "Unresolved events", 10, 1, 5, 4,
+          [target("netwatch_unresolved_events", "A")], unit="short", desc="Change-log entries awaiting authorization.",
+          options=stat_options()),
+    panel(pid := pid + 1, "stat", "Last scan age", 15, 1, 4, 4,
+          [target("time() - netwatch_last_scan_timestamp", "A")], unit="s", desc="Seconds since the last successful scan. Sustained growth means the timer is broken.",
+          options=stat_options()),
+    panel(pid := pid + 1, "piechart", "Devices by type", 19, 1, 5, 4,
+          [target("netwatch_devices_by_type", "A", "{{type}}")],
+          options={"legend": {"displayMode": "list", "placement": "right", "show": True},
+                   "pieType": "pie", "tooltip": {"mode": "single", "sort": "none"}}),
+]
+panels.append(row(pid := pid + 1, "Status Summary", 0, r1))
+
+# Row 2 - Change Detection
+red_orange_yellow = [
+    event_color_override("port_opened", "red"),
+    event_color_override("new_service", "red"),
+    event_color_override("new_device", "orange"),
+    event_color_override("device_gone", "orange"),
+    event_color_override("ip_changed", "yellow"),
+    event_color_override("port_closed", "yellow"),
+    event_color_override("host_down", "orange"),
+    event_color_override("host_recovered", "yellow"),
+]
+r2 = [
+    panel(pid := pid + 1, "timeseries", "Events by type", 0, 5, 12, 6,
+          [target('netwatch_events{type=~"port_opened|new_service|new_device|device_gone|ip_changed|port_closed|host_down|host_recovered"}',
+                  "A", "{{type}}")],
+          unit="short", overrides=red_orange_yellow,
+          desc="Change events from the most recent scan, by type."),
+    panel(pid := pid + 1, "stat", "Baseline drift %", 12, 5, 4, 3,
+          [target("netwatch_baseline_drift_percent", "A")], unit="percent",
+          desc="Share of baseline devices gone or changed in the last scan.",
+          options=stat_options()),
+    panel(pid := pid + 1, "stat", "Baseline age", 16, 5, 4, 3,
+          [target("time() - netwatch_baseline_timestamp", "A")], unit="s",
+          desc="Seconds since the baseline was last promoted.", options=stat_options()),
+    panel(pid := pid + 1, "stat", "Unresolved > 24h", 20, 5, 4, 3,
+          [target("netwatch_unresolved_events_older_24h", "A")], unit="short",
+          desc="Unresolved change-log entries older than 24 hours.", options=stat_options()),
+]
+panels.append(row(pid := pid + 1, "Change Detection", 5, r2))
+
+# Row 3 - Network Health (placeholder queries, documented)
+r3 = [
+    panel(pid := pid + 1, "timeseries", "Probe latency (blackbox exporter)", 0, 12, 8, 5,
+          [target('probe_duration_seconds{job="blackbox", instance="192.168.1.1"} * 1000', "A", "{{instance}}")],
+          unit="ms",
+          desc="PLACEHOLDER: requires the Prometheus blackbox exporter scraping your gateway. Adjust job/instance labels."),
+    panel(pid := pid + 1, "stat", "Probe success", 8, 12, 4, 5,
+          [target('probe_success{job="blackbox", instance="192.168.1.1"}', "A")],
+          unit="short",
+          desc="PLACEHOLDER: 1 = gateway reachable, 0 = down (blackbox exporter).",
+          options=stat_options()),
+    panel(pid := pid + 1, "gauge", "DHCP pool usage", 12, 12, 6, 5,
+          [target('dhcp_pool_used / dhcp_pool_total * 100', "A")], unit="percent",
+          desc="PLACEHOLDER: export DHCP pool usage (e.g. from your router or a dhcpd exporter) as dhcp_pool_used / dhcp_pool_total, then adapt this query."),
+    panel(pid := pid + 1, "stat", "Gateway latency (ICMP)", 18, 12, 6, 5,
+          [target('probe_duration_seconds{job="blackbox", module="icmp", instance="192.168.1.1"} * 1000', "A", "gateway")],
+          unit="ms", desc="PLACEHOLDER: ICMP latency to the gateway via the blackbox exporter.",
+          options=stat_options()),
+]
+panels.append(row(pid := pid + 1, "Network Health", 12, r3))
+
+# Row 4 - Traffic & Security (placeholders)
+r4 = [
+    panel(pid := pid + 1, "timeseries", "Bandwidth (gateway up/down)", 0, 18, 8, 5,
+          [target('rate(ifHCInOctets{instance="192.168.1.1"}[5m]) * 8', "A", "in"),
+           target('rate(ifHCOutOctets{instance="192.168.1.1"}[5m]) * 8', "B", "out")],
+          unit="bps",
+          desc="PLACEHOLDER: requires an SNMP exporter on your gateway. Adapt instance/interface labels."),
+    panel(pid := pid + 1, "table", "Top talkers", 8, 18, 8, 5,
+          [target('topk(10, sum by (src_ip) (increase(firewall_bytes_total[1h])))', "A")],
+          desc="PLACEHOLDER: requires per-host traffic metrics (e.g. from a router/firewall exporter). Adapt to your exporter's metric names."),
+    panel(pid := pid + 1, "stat", "Port-scan attempts (1h)", 16, 18, 8, 5,
+          [target('increase(port_scan_attempts_total[1h])', "A")], unit="short",
+          desc="PLACEHOLDER: feed a port_scan_attempts_total counter from your firewall/IDS (Suricata, pfSense, OPNsense) and adapt the query.",
+          options=stat_options()),
+]
+panels.append(row(pid := pid + 1, "Traffic & Security", 18, r4))
+
+# Row 5 - Change Log (Infinity datasource over netwatch serve)
+r5 = [
+    panel(pid := pid + 1, "table", "Events (last scan)", 0, 24, 12, 7,
+          [{
+              "datasource": INF,
+              "queryType": "json",
+              "source": "url",
+              "url": "http://127.0.0.1:9876/events.json",
+              "format": "table",
+              "root_selector": "",
+              "refId": "A",
+          }],
+          desc="Served by `netwatch serve` (loopback only) from data/events.json."),
+    panel(pid := pid + 1, "table", "Change log (last 200 entries)", 12, 24, 12, 7,
+          [{
+              "datasource": INF,
+              "queryType": "json",
+              "source": "url",
+              "url": "http://127.0.0.1:9876/changelog.json",
+              "format": "table",
+              "root_selector": "",
+              "refId": "A",
+          }],
+          desc="Served by `netwatch serve` (loopback only) from data/changelog.json."),
+]
+panels.append(row(pid := pid + 1, "Change Log", 24, r5))
+
+dashboard = {
+    "uid": "netwatch-change",
+    "title": "NetWatch - Network Change Monitor",
+    "description": "Network change monitoring driven by netwatch: device/port changes, drift, and the authorization backlog. Rows 3-4 use placeholder queries (blackbox exporter, SNMP/firewall) - adapt them to your environment.",
+    "schemaVersion": 39,
+    "version": 1,
+    "editable": True,
+    "graphTooltip": 1,
+    "refresh": "1m",
+    "time": {"from": "now-24h", "to": "now"},
+    "timezone": "browser",
+    "tags": ["netwatch", "network", "change-monitoring"],
+    "templating": {
+        "list": [
+            {
+                "name": "DS_PROMETHEUS",
+                "label": "Prometheus datasource",
+                "type": "datasource",
+                "query": "prometheus",
+                "current": {},
+                "hide": 0,
+                "refresh": 1,
+            },
+            {
+                "name": "DS_INFINITY",
+                "label": "Infinity datasource",
+                "type": "datasource",
+                "query": "yesoreyeram-infinity-datasource",
+                "current": {},
+                "hide": 0,
+                "refresh": 1,
+            },
+        ]
+    },
+    "annotations": {"list": []},
+    "links": [],
+    "panels": panels,
+}
+
+with open("grafana/netwatch-dashboard.json", "w", encoding="utf-8") as fh:
+    json.dump(dashboard, fh, indent=2)
+    fh.write("\n")
+print("wrote grafana/netwatch-dashboard.json with %d top-level panels" % len(panels))

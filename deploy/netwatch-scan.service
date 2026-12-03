@@ -1,0 +1,11 @@
+[Unit]
+Description=NetWatch network scan (discovery + port scan + diff)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/opt/netwatch/deploy/netwatch-scan.sh
+# Scans can take a while on larger networks
+TimeoutStartSec=1800

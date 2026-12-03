@@ -1,0 +1,46 @@
+{
+  "network": "192.168.1.0/24",
+  "data_dir": "data",
+  "scan": {
+    "nmap_binary": "nmap",
+    "discovery_args": "-sn",
+    "port_scan_args": "-Pn -n -sT",
+    "ports": [22, 80, 443, 8080],
+    "timeout_seconds": 600
+  },
+  "device_type_overrides": {
+    "aa:bb:cc:dd:ee:01": "router",
+    "192.168.1.10": "nas"
+  },
+  "mac_prefix_types": {
+    "00:1a:11": "google",
+    "b8:27:eb": "raspberry-pi",
+    "dc:a6:32": "raspberry-pi",
+    "00:1b:63": "apple",
+    "ac:de:48": "apple"
+  },
+  "severity": {
+    "new_device": "medium",
+    "device_gone": "medium",
+    "ip_changed": "medium",
+    "port_opened": "high",
+    "port_closed": "low",
+    "new_service": "high",
+    "host_down": "medium",
+    "host_recovered": "low"
+  },
+  "host_down_after_checks": 2,
+  "report": {
+    "enabled": true,
+    "path": "report.md"
+  },
+  "metrics": {
+    "enabled": true,
+    "path": "netwatch.prom"
+  },
+  "serve": {
+    "host": "127.0.0.1",
+    "port": 9876
+  },
+  "max_log_events": 5000
+}
