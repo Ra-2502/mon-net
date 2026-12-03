@@ -347,8 +347,12 @@ def poll_all(config):
     if events:
         from . import changelog
 
-        changelog.append(log_path, events, "snmp-%s" % utc_iso().replace(":", "").replace("-", ""),
+        scan_id = "snmp-%s" % utc_iso().replace(":", "").replace("-", "")
+        changelog.append(log_path, events, scan_id,
                          max_events=config.get("max_log_events"))
+        from . import notify
+
+        notify.dispatch(config, events, scan_id=scan_id)
     exporter = otel.OTLPExporter(config)
     if exporter.enabled:
         exporter.export_logs([dict(e, scan_id="snmp") for e in events])

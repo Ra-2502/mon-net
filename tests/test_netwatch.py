@@ -942,3 +942,217 @@ def test_serve_agent_ingest_auth(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+# --- notifications ------------------------------------------------------------
+
+def _http_sink_server(requests_log, path_check=None):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class SinkHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length)
+            requests_log.append({
+                "path": self.path,
+                "headers": dict(self.headers),
+                "body": body.decode("utf-8"),
+            })
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, fmt, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), SinkHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1]
+
+
+def _notify_config(tmp_path, sinks, **overrides):
+    cfg = {
+        "data_dir": str(tmp_path),
+        "notifications": {
+            "enabled": True,
+            "severity_floor": "medium",
+            "cooldown_seconds": 0,
+            "state_path": "notify_state.json",
+            "sinks": sinks,
+        },
+    }
+    cfg["notifications"].update(overrides)
+    return cfg
+
+
+def _high_event(ip="192.168.1.99"):
+    return {
+        "event": "port_opened", "severity": "high",
+        "device": {"key": ip, "mac": None, "ip": ip, "hostname": "test-host",
+                   "device_type": "unknown"},
+        "details": {"port": 8080, "protocol": "tcp", "service": "http-proxy"},
+        "timestamp": "2024-01-01T00:00:00Z",
+    }
+
+
+def test_notify_disabled_and_severity_floor(tmp_path):
+    from netwatch import notify
+    cfg = _notify_config(tmp_path, [], enabled=False)
+    assert notify.dispatch(cfg, [_high_event()]) == {}
+    cfg = _notify_config(tmp_path, [], severity_floor="high")
+    low = dict(_high_event(), severity="low")
+    assert notify.dispatch(cfg, [low]) == {}
+    assert notify.dispatch(cfg, []) == {}
+
+
+def test_notify_severity_floor_and_cooldown(tmp_path):
+    from netwatch import notify
+    events = [_high_event(), dict(_high_event(), event="new_device",
+                                  severity="medium")]
+    cfg = _notify_config(tmp_path, [], severity_floor="medium",
+                         cooldown_seconds=3600)
+    assert notify.dispatch(cfg, events) == {}
+    calls = []
+    cfg["notifications"]["sinks"] = [{"type": "webhook",
+                                      "url": "http://127.0.0.1:1/none"}]
+    dispatch_result = notify.dispatch(cfg, events)
+    assert not dispatch_result
+    assert notify.severity_floor(cfg) == 1
+
+
+def test_notify_quiet_hours():
+    from datetime import datetime
+    from netwatch import notify
+    overnight = {"start": "23:00", "end": "07:00"}
+    assert notify._within_quiet_hours(overnight, datetime(2024, 1, 1, 23, 30))
+    assert notify._within_quiet_hours(overnight, datetime(2024, 1, 1, 3, 0))
+    assert not notify._within_quiet_hours(overnight, datetime(2024, 1, 1, 12, 0))
+    daytime = {"start": "09:00", "end": "17:00"}
+    assert notify._within_quiet_hours(daytime, datetime(2024, 1, 1, 12, 0))
+    assert not notify._within_quiet_hours(daytime, datetime(2024, 1, 1, 8, 0))
+    assert not notify._within_quiet_hours(None, datetime(2024, 1, 1, 12, 0))
+
+
+def test_notify_webhook_sink(tmp_path):
+    from netwatch import notify
+    log = []
+    server, port = _http_sink_server(log)
+    try:
+        cfg = _notify_config(tmp_path, [
+            {"type": "webhook", "url": "http://127.0.0.1:%d/hook" % port,
+             "headers": {"X-Custom": "yes"}},
+        ])
+        result = notify.dispatch(cfg, [_high_event()], scan_id="20240101T000000Z")
+        assert result == {"webhook": 1}
+        payload = json.loads(log[0]["body"])
+        assert payload["title"] == "netwatch: port_opened (high)"
+        assert payload["severity"] == "high"
+        assert "test-host" in payload["body"]
+        assert "Scan:     20240101T000000Z" in payload["body"]
+        received = {k.lower(): v for k, v in log[0]["headers"].items()}
+        assert received.get("x-custom") == "yes"
+        assert received.get("x-netwatch-severity") == "high"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_notify_ntfy_sink(tmp_path):
+    from netwatch import notify
+    log = []
+    server, port = _http_sink_server(log)
+    try:
+        cfg = _notify_config(tmp_path, [
+            {"type": "ntfy", "server": "http://127.0.0.1:%d" % port,
+             "topic": "netwatch-alerts", "token": "tkn"},
+        ])
+        result = notify.dispatch(cfg, [_high_event()])
+        assert result == {"ntfy": 1}
+        assert log[0]["path"] == "/netwatch-alerts"
+        assert log[0]["headers"].get("Title") == "netwatch: port_opened (high)"
+        assert log[0]["headers"].get("Priority") == "high"
+        assert log[0]["headers"].get("Authorization") == "Bearer tkn"
+        assert "port" in log[0]["body"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_notify_telegram_sink(tmp_path):
+    from netwatch import notify
+    log = []
+    server, port = _http_sink_server(log)
+    try:
+        cfg = _notify_config(tmp_path, [
+            {"type": "telegram", "api_url": "http://127.0.0.1:%d" % port,
+             "bot_token": "123:abc", "chat_id": "42"},
+        ])
+        result = notify.dispatch(cfg, [_high_event()])
+        assert result == {"telegram": 1}
+        assert log[0]["path"] == "/bot123:abc/sendMessage"
+        payload = json.loads(log[0]["body"])
+        assert payload["chat_id"] == "42"
+        assert "port_opened" in payload["text"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_notify_email_sink(monkeypatch, tmp_path):
+    from netwatch import notify
+    sent = {}
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            sent["host"], sent["port"] = host, port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def starttls(self):
+            sent["starttls"] = True
+
+        def login(self, user, password):
+            sent["login"] = user
+
+        def send_message(self, message):
+            sent["message"] = message
+
+    monkeypatch.setattr(notify.smtplib, "SMTP", FakeSMTP)
+    cfg = _notify_config(tmp_path, [{
+        "type": "email", "smtp_host": "smtp.example.com", "smtp_port": 587,
+        "username": "user", "password": "secret",
+        "from_addr": "nw@example.com", "to_addrs": ["ops@example.com"],
+    }])
+    result = notify.dispatch(cfg, [_high_event()])
+    assert result == {"email": 1}
+    assert sent["host"] == "smtp.example.com" and sent["port"] == 587
+    assert sent["starttls"] and sent["login"] == "user"
+    message = sent["message"]
+    assert message["Subject"] == "netwatch: port_opened (high)"
+    assert message["From"] == "nw@example.com"
+    assert "ops@example.com" in message["To"]
+    body = message.get_content()
+    assert "port_opened" in body and "test-host" in body
+
+
+def test_notify_fail_quiet_and_cooldown_state(tmp_path):
+    from netwatch import notify, snapshot
+    cfg = _notify_config(tmp_path, [
+        {"type": "webhook", "url": "http://127.0.0.1:9/nope"},
+    ], cooldown_seconds=3600)
+    result = notify.dispatch(cfg, [_high_event()])
+    assert result == {}
+    state = json.load(open(os.path.join(str(tmp_path), "notify_state.json"),
+                           encoding="utf-8"))
+    assert "port_opened:192.168.1.99" in state["last_sent"]
+    assert notify.dispatch(cfg, [_high_event()]) == {}
+    atomic = snapshot.data_file(cfg, "notify_state.json")
+    assert os.path.exists(atomic)

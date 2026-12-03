@@ -327,6 +327,59 @@ rotation, and known-bad client fingerprints without breaking privacy or
 breaking TLS 1.3. Full decryption requires a MITM proxy with a deployed root
 CA (mitmproxy / Palo Alto / Fortinet style) — out of scope by design.
 
+## Alerts & notifications (`notifications`)
+
+Every event that lands in the change log can also be pushed out to notification
+channels. Add a `notifications` section to `config.json`:
+
+```json
+"notifications": {
+  "enabled": true,
+  "severity_floor": "high",
+  "cooldown_seconds": 300,
+  "quiet_hours": {"start": "23:00", "end": "07:00"},
+  "sinks": [
+    {"type": "webhook", "url": "https://hooks.slack.com/services/YOURS"},
+    {"type": "email", "smtp_host": "smtp.example.com", "smtp_port": 587,
+     "username": "alerts@example.com", "password": "...",
+     "from_addr": "netwatch@example.com", "to_addrs": ["ops@example.com"]},
+    {"type": "telegram", "bot_token": "...", "chat_id": "..."},
+    {"type": "ntfy", "topic": "your-private-topic", "token": ""}
+  ]
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `severity_floor` | Minimum severity to send: `low`, `medium`, or `high` (default `high`) |
+| `cooldown_seconds` | Per event+device dedup window; repeat alerts for the same thing are suppressed (default 300) |
+| `quiet_hours` | `null` or `{"start": "23:00", "end": "07:00"}`; suppresses sends in that wall-clock window (overnight windows supported). Events are still logged, just not pushed |
+| `state_path` | Cooldown state file in `data/` (`notify_state.json`) |
+
+Sink types:
+
+- **webhook** — POSTs `{title, body, severity}` as JSON to any URL. Works with
+  Slack (Incoming Webhooks), Discord, Microsoft Teams, Mattermost, and anything
+  else accepting JSON. Extra `headers` are merged in (use for bot tokens).
+- **email** — SMTP with STARTTLS (default on, port 587); set `username` only if
+  your server requires auth.
+- **telegram** — `bot_token` from @BotFather, `chat_id` of the target chat; push
+  to your phone.
+- **ntfy** — pushes to `server/topic` (self-hosted ntfy or ntfy.sh) with
+  severity-mapped priority; optional bearer `token`.
+
+Dispatch hooks into every producer — scan diffs, host-down, sniff security and
+DNS/DHCP events, NetFlow scan detection, SNMP up/down, TLS certificate events,
+and agent health — so one config covers all alerting. Every send failure is
+logged on stderr once and never breaks monitoring. **Secrets note:** SMTP
+passwords, bot tokens, and webhook URLs live in `config.json` — keep it
+root-readable (`chmod 600`) and never commit it (only `config.example.json` is
+in git).
+
+Alternative with zero code: since all events already flow to Loki via OTel and
+to Prometheus as metrics, Grafana Alerting / Alertmanager can page the same
+sinks off those datasources once you run a real stack.
+
 ## Agent-based infrastructure monitoring (`netwatch-agent`)
 
 A stdlib-only host agent for servers/VMs (Linux `/proc` today; run it

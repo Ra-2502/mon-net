@@ -164,6 +164,10 @@ def cmd_scan(args, config):
         )
     elif config.get("max_log_events") is not None:
         changelog.trim_file(log_path, config["max_log_events"])
+    if scan_events:
+        from . import notify
+
+        notify.dispatch(config, scan_events, scan_id=snapshot_dict["scan_id"])
 
     from .changelog import unresolved_older_than
 

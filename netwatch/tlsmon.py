@@ -25,7 +25,6 @@ import socket
 import ssl
 from datetime import datetime, timezone
 
-from . import otel
 from .baseline import atomic_write_json
 
 
@@ -220,13 +219,4 @@ def check_devices(config, snapshot):
     atomic_write_json(state_path, state)
     atomic_write_json(os.path.join(config["data_dir"], "tls.json"),
                       {"checked_at": utc_iso(), "certificates": results})
-    if events:
-        from . import changelog
-
-        changelog.append(os.path.join(config["data_dir"], "change_log.jsonl"), events,
-                         "tls-%s" % utc_iso().replace(":", "").replace("-", ""),
-                         max_events=config.get("max_log_events"))
-        exporter = otel.OTLPExporter(config)
-        if exporter.enabled:
-            exporter.export_logs([dict(e, scan_id="tls") for e in events])
     return events, results
