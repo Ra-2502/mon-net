@@ -263,6 +263,9 @@ def _flush(config, log_path, scan_id, events, stats):
     write_flow_metrics(config, stats)
     if events:
         changelog.append(log_path, events, scan_id, max_events=config.get("max_log_events"))
+        from . import notify
+
+        notify.dispatch(config, events, scan_id=scan_id)
     exporter = otel.OTLPExporter(config)
     if exporter.enabled:
         exporter.export_logs([dict(e, scan_id=scan_id) for e in events])

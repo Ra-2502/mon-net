@@ -137,5 +137,40 @@
     "interval_seconds": 60,
     "endpoint": "http://127.0.0.1:9876/agent/ingest",
     "down_after_misses": 3
+  },
+  "notifications": {
+    "enabled": false,
+    "severity_floor": "high",
+    "cooldown_seconds": 300,
+    "quiet_hours": null,
+    "state_path": "notify_state.json",
+    "sinks": [
+      {
+        "type": "webhook",
+        "url": "https://hooks.example.com/services/YOURS",
+        "headers": {}
+      },
+      {
+        "type": "email",
+        "smtp_host": "smtp.example.com",
+        "smtp_port": 587,
+        "username": "alerts@example.com",
+        "password": "SMTP-PASSWORD",
+        "from_addr": "netwatch@example.com",
+        "to_addrs": ["ops@example.com"],
+        "use_starttls": true
+      },
+      {
+        "type": "telegram",
+        "bot_token": "TELEGRAM-BOT-TOKEN",
+        "chat_id": "TELEGRAM-CHAT-ID"
+      },
+      {
+        "type": "ntfy",
+        "server": "https://ntfy.sh",
+        "topic": "your-private-topic-name",
+        "token": ""
+      }
+    ]
   }
 }

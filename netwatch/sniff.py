@@ -450,6 +450,9 @@ class DNSDHCPMonitor:
         created = []
         if events:
             created = changelog.append(self.log_path, events, scan_id, max_events=self.config.get("max_log_events"))
+            from . import notify
+
+            notify.dispatch(self.config, events, scan_id=scan_id)
         exporter = otel.OTLPExporter(self.config)
         if exporter.enabled:
             exporter.export_logs([dict(e, scan_id=scan_id) for e in events])

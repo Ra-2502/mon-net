@@ -109,6 +109,14 @@ DEFAULTS = {
         "endpoint": "http://127.0.0.1:9876/agent/ingest",
         "down_after_misses": 3,
     },
+    "notifications": {
+        "enabled": False,
+        "severity_floor": "high",
+        "cooldown_seconds": 300,
+        "quiet_hours": None,
+        "state_path": "notify_state.json",
+        "sinks": [],
+    },
     "report": {
         "enabled": True,
         "path": "report.md",
