@@ -1,0 +1,32 @@
+# NetWatch + observability stack.
+#
+#   cp config.example.json config.json   # then edit (network, notifications, otel.enabled=true)
+#   docker compose up -d                 # starts Grafana+OTel and netwatch serve
+#   docker compose run --rm netwatch scan        # one scan
+#   docker compose run --rm netwatch baseline promote data/latest.json
+#
+# Grafana: http://localhost:3000 (netwatch events arrive via OTel on 4318).
+# netwatch uses host networking so nmap/SNMP/NetFlow reach your real LAN
+# (Linux only; on Docker Desktop use your machine's IP in config.json instead).
+services:
+  otel-lgtm:
+    image: grafana/otel-lgtm:latest
+    container_name: netwatch-otel
+    ports:
+      - "3000:3000"
+      - "4317:4317"
+      - "4318:4318"
+    volumes:
+      - otel-data:/data
+
+  netwatch:
+    build: .
+    container_name: netwatch
+    network_mode: host
+    command: serve
+    volumes:
+      - ./config.json:/opt/netwatch/config.json:ro
+      - ./data:/opt/netwatch/data
+
+volumes:
+  otel-data:

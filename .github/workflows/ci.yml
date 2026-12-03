@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: python -m pip install -e .[dev]
+
+      - name: Tests
+        run: pytest
+
+      - name: CLI smoke
+        run: |
+          netwatch --version
+          netwatch --help | grep -q "scan"
+
+      - name: Config fixtures are valid JSON
+        run: |
+          python -c "import json; json.load(open('config.example.json'))"
+          python -c "import json; json.load(open('grafana/netwatch-dashboard.json'))"

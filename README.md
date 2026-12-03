@@ -418,3 +418,28 @@ after downtime).
 ## License
 
 MIT
+
+## Docker & GNS3 appliance
+
+```bash
+docker build -t netwatch .
+docker run --rm --network host -v $PWD/config.json:/opt/netwatch/config.json:ro \
+       -v $PWD/data:/opt/netwatch/data netwatch scan
+```
+
+`--network host` (Linux) lets nmap see your real LAN. For GNS3, build the image
+once and add it as a Docker node in your topology — netwatch then appears as an
+appliance in the lab. In GNS3 node settings, give it a start command of
+`scan` (or `serve`) instead of the default `--help`. `netwatch sniff` inside
+Docker additionally needs `--cap-add=NET_RAW` and a shared interface.
+
+`docker-compose.yml` starts the full observability stack: Grafana + OTel
+receiver (`grafana/otel-lgtm`) plus netwatch serve — set `otel.enabled: true`
+in `config.json` and events stream straight into Grafana at
+`http://localhost:3000`.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs the test suite on Python 3.9 and 3.12 for
+every push and pull request, plus a CLI smoke test and JSON fixture
+validation.
