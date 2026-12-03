@@ -2,6 +2,13 @@
 
 import json
 import os
+import socket
+import struct
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -538,3 +545,400 @@ def test_dhcp_allowed_server_not_rogue(tmp_path):
     events, stats = monitor.evaluate(flush=True)
     assert not [e for e in events if e["event"] == "dhcp_rogue_server"]
     assert stats["dhcp"]["acks"] == 1
+
+
+# --- SNMP BER / client --------------------------------------------------------
+
+def _tlv(tag, value):
+    if len(value) < 128:
+        return bytes([tag, len(value)]) + value
+    length = len(value).to_bytes((len(value).bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(length)]) + length + value
+
+
+def _int(i):
+    return _tlv(0x02, i.to_bytes(max(1, (i.bit_length() + 8) // 8), "big"))
+
+
+def _octets(b):
+    return _tlv(0x04, b)
+
+
+def _snmp_response(oid, value_tag, value_raw, error_status=0, request_id=7):
+    from netwatch.snmp import _oid
+    varbinds = _tlv(0x30, _oid(oid) + _tlv(value_tag, value_raw))
+    pdu = _tlv(0xA2, _int(request_id) + _int(error_status) + _int(0) + _tlv(0x30, varbinds))
+    return _tlv(0x30, _int(1) + _octets(b"public") + pdu)
+
+
+def test_snmp_encode_and_parse_response_roundtrip():
+    from netwatch import snmp
+    packet = snmp.encode_get("public", ["1.3.6.1.2.1.1.1.0"])
+    assert packet[0] == 0x30
+    response = _snmp_response("1.3.6.1.2.1.1.5.0", 0x04, b"gw1")
+    parsed = dict(snmp.parse_response(response))
+    assert parsed["1.3.6.1.2.1.1.5.0"] == "gw1"
+
+
+def test_snmp_parse_response_error_status_raises():
+    from netwatch import snmp
+    response = _snmp_response("1.3.6.1.2.1.1.1.0", 0x05, b"", error_status=2)
+    with pytest.raises(ValueError, match="error-status=2"):
+        snmp.parse_response(response)
+
+
+def test_snmp_client_get_and_walk_against_responder(tmp_path):
+    from netwatch import snmp as snmp_mod
+
+    get_values = {
+        snmp_mod.OID_SYS_DESCR: (0x04, b"Linux gw 5.4"),
+        snmp_mod.OID_SYS_NAME: (0x04, b"gw1"),
+        snmp_mod.OID_SYS_UPTIME: (0x43, b"\x00\x01\xe2\x40"),
+    }
+    walk_chain = [
+        (snmp_mod.OID_IF_TABLE + ".2.1", 0x04, b"eth0"),
+        (snmp_mod.OID_IF_TABLE + ".2.2", 0x04, b"eth1"),
+        (snmp_mod.OID_IF_TABLE + ".7.1", 0x02, b"\x01"),
+        (snmp_mod.OID_IF_TABLE + ".7.2", 0x02, b"\x02"),
+    ]
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+
+    def responder():
+        while True:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except OSError:
+                return
+            tag, message, _ = snmp_mod._parse_tlv(data)
+            _t, _ver, pos = snmp_mod._parse_tlv(message)
+            _t, _comm, pos = snmp_mod._parse_tlv(message, pos)
+            pdu_tag, pdu, _ = snmp_mod._parse_tlv(message, pos)
+            _t, _rid, pos = snmp_mod._parse_tlv(pdu)
+            _t, error_status, pos = snmp_mod._parse_tlv(pdu, pos)
+            _t, error_index, pos = snmp_mod._parse_tlv(pdu, pos)
+            _t, varbinds, _ = snmp_mod._parse_tlv(pdu, pos)
+            requested = []
+            vpos = 0
+            while vpos < len(varbinds):
+                _t, vb, vpos = snmp_mod._parse_tlv(varbinds, vpos)
+                t, oid_raw, inner = snmp_mod._parse_tlv(vb)
+                requested.append(snmp_mod._decode_oid(oid_raw))
+            reply = []
+            if pdu_tag == 0xA0:
+                for oid in requested:
+                    vtag, vraw = get_values[oid]
+                    reply.append((oid, vtag, vraw))
+            else:
+                current = requested[0]
+                nxt = next((e for e in walk_chain if e[0] > current), None)
+                if nxt:
+                    reply.append(nxt)
+                else:
+                    reply.append(("1.3.6.1.2.1.3", 0x05, b""))
+            varbind_list = b"".join(
+                _tlv(0x30, snmp_mod._oid(oid) + _tlv(vtag, vraw))
+                for oid, vtag, vraw in reply
+            )
+            response_pdu = _tlv(0xA2, _int(1) + _int(0) + _int(0) + _tlv(0x30, varbind_list))
+            packet = _tlv(0x30, _int(1) + _octets(b"public") + response_pdu)
+            sock.sendto(packet, addr)
+
+    thread = threading.Thread(target=responder, daemon=True)
+    thread.start()
+    try:
+        client = snmp_mod.SNMPClient("127.0.0.1", timeout=1.0, retries=0, port=port)
+        system = client.get(list(get_values))
+        assert system[snmp_mod.OID_SYS_NAME] == "gw1"
+        assert system[snmp_mod.OID_SYS_UPTIME] == 123456
+        rows = client.walk(snmp_mod.OID_IF_TABLE)
+        assert rows[snmp_mod.OID_IF_TABLE + ".2.1"] == "eth0"
+        assert rows[snmp_mod.OID_IF_TABLE + ".7.2"] == 2
+    finally:
+        sock.close()
+        thread.join(timeout=2)
+
+
+def test_snmp_device_health_score():
+    from netwatch import snmp
+    assert snmp.device_health_score(False, {}, False) == 0
+    up = {"1": {"oper_status": "up", "ifInErrors": 0, "ifOutErrors": 0, "ifInOctets": 10 ** 9, "ifOutOctets": 10 ** 9}}
+    assert snmp.device_health_score(True, up, False) == 100
+    down_only = {"1": {"oper_status": "down", "ifInErrors": 0, "ifOutErrors": 0, "ifInOctets": 0, "ifOutOctets": 0}}
+    assert snmp.device_health_score(True, down_only, False) == 60
+    assert snmp.device_health_score(True, up, True) == 80
+
+
+# --- NetFlow v5 ---------------------------------------------------------------
+
+def _v5_packet(records, exporter_epoch=None):
+    header = struct.pack(
+        ">HHIIIIBBH",
+        5, len(records), 1000, 1700000000, 0, 1, 0, 0, 0,
+    )
+    body = b""
+    for rec in records:
+        body += socket.inet_aton(rec["src"]) + socket.inet_aton(rec["dst"])
+        body += b"\x00" * 8  # nexthop + input/output ifindex
+        body += struct.pack(">II", rec["packets"], rec["octets"])
+        body += b"\x00" * 8  # start/stop epoch
+        body += struct.pack(">HH", rec.get("sport", 40000), rec["dport"])
+        body += b"\x00"  # pad
+        body += bytes([rec.get("tcp_flags", 0)])
+        body += b"\x00"  # pad
+        body += bytes([rec.get("protocol", 6)])
+        body += b"\x00" * 4  # tos + src_as + dst_as + mask padding
+        body += b"\x00" * 4
+    return header + body
+
+
+def _flow_record(dst, dport, sport=40000, packets=1, octets=60, protocol=6):
+    return {"src": "10.0.0.9", "dst": dst, "dport": dport, "sport": sport,
+            "packets": packets, "octets": octets, "protocol": protocol}
+
+
+def test_flow_parse_v5_packet_roundtrip():
+    from netwatch import flow
+    packet = _v5_packet([_flow_record("10.0.0.1", 22)])
+    parsed = flow.parse_v5_packet(packet)
+    assert parsed is not None
+    header, records = parsed
+    assert header["flows"] == 1
+    assert records[0]["src_ip"] == "10.0.0.9"
+    assert records[0]["dst_ip"] == "10.0.0.1"
+    assert records[0]["dst_port"] == 22
+    assert records[0]["octets"] == 60
+    assert flow.parse_v5_packet(b"\x00\x09" + b"\x00" * 22) is None
+
+
+def test_flow_talker_scan_score_detects_port_scan(tmp_path):
+    from netwatch import flow
+    config = {"data_dir": str(tmp_path), "flow": {"thresholds": {}}}
+    analyzer = flow.FlowAnalyzer(config)
+    records = [
+        _flow_record("10.0.0.%d" % (i % 25 + 1), 1000 + i, packets=1, octets=60)
+        for i in range(40)
+    ]
+    analyzer.accept_packet(_v5_packet(records), "10.9.9.1")
+    events, stats = analyzer.evaluate(flush=True)
+    scans = [e for e in events if e["event"] == "flow_port_scan_suspected"]
+    assert len(scans) == 1
+    assert scans[0]["device"]["ip"] == "10.0.0.9"
+    assert scans[0]["details"]["score"] == 85
+    assert "distinct_ports(40)" in scans[0]["details"]["reasons"]
+    assert stats["scan_suspects"][0]["src_ip"] == "10.0.0.9"
+    assert stats["talker_scores"]["10.0.0.9"] == 85
+
+
+def test_flow_volume_spike_and_new_exporter(tmp_path):
+    from netwatch import flow
+    config = {"data_dir": str(tmp_path),
+              "flow": {"thresholds": {"min_windows": 1, "volume_spike_factor": 2.0}}}
+    analyzer = flow.FlowAnalyzer(config)
+    analyzer.accept_packet(_v5_packet([_flow_record("10.0.0.1", 443, octets=1000)]), "10.9.9.1")
+    events, _ = analyzer.evaluate(flush=True)
+    assert [e["event"] for e in events] == ["flow_new_exporter"]
+    analyzer.accept_packet(_v5_packet([_flow_record("10.0.0.1", 443, octets=10000)]), "10.9.9.1")
+    events, _ = analyzer.evaluate(flush=True)
+    spikes = [e for e in events if e["event"] == "flow_volume_spike"]
+    assert len(spikes) == 1
+    assert spikes[0]["details"]["factor"] == 10.0
+    assert not [e for e in events if e["event"] == "flow_new_exporter"]
+
+
+# --- ThreatMonitor (passive security) -----------------------------------------
+
+def _sec_config(tmp_path, **overrides):
+    sec = {"min_score": 50, "scan_distinct_ports": 10, "syn_flood_packets": 10,
+           "probe_packets": 5, "icmp_sweep_hosts": 5}
+    sec.update(overrides)
+    return {"data_dir": str(tmp_path), "sniff": {"sec": sec}}
+
+
+FIN, SYN, RST, PSH, ACK, URG = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
+
+
+def test_threat_monitor_port_scan(tmp_path):
+    from netwatch import secmon
+    monitor = secmon.ThreatMonitor(_sec_config(tmp_path))
+    for port in range(1024, 1044):
+        monitor.handle_tcp("10.9.9.9", "192.168.1.50", 40000, port, SYN)
+    events, stats = monitor.evaluate(flush=True)
+    scans = [e for e in events if e["event"] == "port_scan_suspected"]
+    assert len(scans) == 1
+    assert scans[0]["details"]["score"] >= 50
+    assert "syn_no_handshake(20)" in scans[0]["details"]["reasons"]
+    assert stats["suspects"][0]["src_ip"] == "10.9.9.9"
+
+
+def test_threat_monitor_syn_flood(tmp_path):
+    from netwatch import secmon
+    monitor = secmon.ThreatMonitor(_sec_config(tmp_path))
+    for _ in range(12):
+        monitor.handle_tcp("10.9.9.9", "192.168.1.50", 40000, 443, SYN)
+    events, _ = monitor.evaluate(flush=True)
+    floods = [e for e in events if e["event"] == "syn_flood_suspected"]
+    assert len(floods) == 1
+    assert floods[0]["details"]["syn_packets"] == 12
+
+
+def test_threat_monitor_aggressive_probes(tmp_path):
+    from netwatch import secmon
+    monitor = secmon.ThreatMonitor(_sec_config(tmp_path))
+    for _ in range(6):
+        monitor.handle_tcp("10.9.9.9", "192.168.1.50", 40000, 80, FIN | PSH | URG)
+    events, _ = monitor.evaluate(flush=True)
+    probes = [e for e in events if e["event"] == "aggressive_probe_suspected"]
+    assert len(probes) == 1
+    assert "xmas" in probes[0]["details"]["kinds"]
+
+
+def test_threat_monitor_icmp_sweep_and_clean_source(tmp_path):
+    from netwatch import secmon
+    monitor = secmon.ThreatMonitor(_sec_config(tmp_path))
+    for i in range(1, 7):
+        monitor.handle_icmp("10.9.9.9", "192.168.1.%d" % i, 8)
+    events, _ = monitor.evaluate(flush=True)
+    assert [e["event"] for e in events] == ["icmp_sweep_suspected"]
+    clean = secmon.ThreatMonitor(_sec_config(tmp_path))
+    clean.handle_tcp("10.0.0.2", "192.168.1.1", 50000, 443, SYN)
+    clean.handle_tcp("10.0.0.2", "192.168.1.1", 50000, 443, SYN | ACK)
+    events, stats = clean.evaluate(flush=True)
+    assert not events
+    assert stats["sources"]["10.0.0.2"]["synack"] == 1
+
+
+# --- TLS / JA3 ----------------------------------------------------------------
+
+def _client_hello_bytes():
+    exts = [
+        (0x0000, b"\x00\x00\x00"),
+        (0x000A, b"\x00\x02\x00\x1d"),
+        (0x000B, b"\x01\x00"),
+    ]
+    ext_blob = b"".join(struct.pack(">HH", t, len(b)) + b for t, b in exts)
+    body = (
+        b"\x03\x03" + b"\x11" * 32 + b"\x00"
+        + struct.pack(">H", 2) + b"\x13\x01"
+        + b"\x01\x00"
+        + struct.pack(">H", len(ext_blob)) + ext_blob
+    )
+    hs = b"\x01" + struct.pack(">I", len(body))[1:] + body
+    return b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+
+
+def test_ja3_fingerprint_from_client_hello():
+    from netwatch import tlsmon
+    result = tlsmon.ja3_from_client_hello(_client_hello_bytes())
+    assert result is not None
+    ja3_string, ja3_md5 = result
+    assert ja3_string == "0303-1301-0,10,11-001d-00"
+    assert len(ja3_md5) == 32
+    assert tlsmon.ja3_from_client_hello(b"\x17\x03\x03garbage") is None
+
+
+def test_evaluate_certificate_expiry_and_rotation(tmp_path):
+    from netwatch import tlsmon
+    config = {"data_dir": str(tmp_path), "tls": {"cert_warning_days": 30}}
+    expiring = (datetime.now(timezone.utc) + timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    healthy = (datetime.now(timezone.utc) + timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    state = {"certs": {"10.0.0.5": {"sha256": "a" * 64, "not_after": healthy}}}
+    events, days = tlsmon.evaluate_certificate(
+        config,
+        {"host": "10.0.0.5", "sha256": "b" * 64, "not_after": expiring},
+        state,
+    )
+    names = sorted(e["event"] for e in events)
+    assert names == ["tls_cert_changed", "tls_cert_expiring"]
+    assert 0 <= days <= 30
+    events, days = tlsmon.evaluate_certificate(
+        config,
+        {"host": "10.0.0.6", "sha256": "c" * 64, "not_after": "2020-01-01T00:00:00Z"},
+        state,
+    )
+    assert [e["event"] for e in events] == ["tls_cert_expired"]
+    assert days < 0
+    events, _ = tlsmon.evaluate_certificate(
+        config,
+        {"host": "10.0.0.7", "sha256": "d" * 64, "not_after": healthy},
+        state,
+    )
+    assert events == []
+
+
+# --- Host agent ---------------------------------------------------------------
+
+def test_agent_collect_proc_metrics():
+    from netwatch import agent
+    metrics = agent.collect(interval_hint=0.05)
+    assert 0 <= metrics["cpu_percent"] <= 100
+    assert 0 <= metrics["mem_percent"] <= 100
+    assert 0 <= metrics["disk_root_percent"] <= 100
+    assert metrics["uptime_seconds"] >= 0
+    assert metrics["load1"] >= 0
+
+
+def test_agent_health_staleness(tmp_path):
+    from netwatch import agent
+    config = {"data_dir": str(tmp_path),
+              "agent": {"interval_seconds": 60, "down_after_misses": 1}}
+    agents = {
+        "fresh-host-abcd1234": {"hostname": "fresh", "ip": "192.168.1.10",
+                                "last_seen": agent.utc_iso(), "announced": False, "down": False},
+        "stale-host-efef1234": {"hostname": "stale", "ip": "192.168.1.11",
+                                "last_seen": "2020-01-01T00:00:00Z", "announced": True, "down": False},
+    }
+    with open(os.path.join(str(tmp_path), "agents.json"), "w", encoding="utf-8") as handle:
+        json.dump(agents, handle)
+    events, health = agent.agent_health(config)
+    names = sorted(e["event"] for e in events)
+    assert names == ["agent_down", "agent_registered"]
+    assert health == {"agents": 2, "down": 1}
+    events, health = agent.agent_health(config)
+    assert events == []
+
+
+# --- serve /agent/ingest ------------------------------------------------------
+
+def test_serve_agent_ingest_auth(tmp_path):
+    from netwatch import serve
+    data_dir = str(tmp_path / "data")
+    os.makedirs(data_dir)
+    config = {"agent": {"token": "s3cret"}}
+    server = serve.make_server("127.0.0.1", 0, data_dir, config)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        payload = json.dumps({
+            "agent_id": "host-abcd1234",
+            "hostname": "host",
+            "timestamp": "2024-01-01T00:00:00Z",
+            "metrics": {"cpu_percent": 3.5},
+        }).encode()
+        request = urllib.request.Request(
+            "http://127.0.0.1:%d/agent/ingest" % port,
+            data=payload,
+            headers={"Content-Type": "application/json", "X-NetWatch-Token": "s3cret"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            assert response.status == 200
+        agents = json.load(open(os.path.join(data_dir, "agents.json"), encoding="utf-8"))
+        assert agents["host-abcd1234"]["metrics"]["cpu_percent"] == 3.5
+        assert os.path.isfile(os.path.join(data_dir, "netwatch_agents.prom"))
+
+        bad = urllib.request.Request(
+            "http://127.0.0.1:%d/agent/ingest" % port,
+            data=payload,
+            headers={"Content-Type": "application/json", "X-NetWatch-Token": "wrong"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(bad, timeout=5)
+        assert excinfo.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

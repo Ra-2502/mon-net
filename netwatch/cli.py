@@ -79,6 +79,19 @@ def build_parser():
         help="Seconds to capture (default: config sniff.duration_seconds, 0 = until Ctrl+C).",
     )
 
+    p_snmp = sub.add_parser("snmp", help="Poll SNMP v2c device health and interface rates.")
+    _add_config_arg(p_snmp)
+
+    p_flow = sub.add_parser("flow", help="Collect NetFlow v5 and score talkers for scans.")
+    _add_config_arg(p_flow)
+    p_flow.add_argument(
+        "--duration", type=int, default=None,
+        help="Seconds to listen (default: config flow.duration_seconds, 0 = until Ctrl+C).",
+    )
+
+    p_agent = sub.add_parser("agent", help="Run the local host agent (report to netwatch serve).")
+    _add_config_arg(p_agent)
+
     return parser
 
 
@@ -126,6 +139,20 @@ def cmd_scan(args, config):
     )
     baseline_mod.save_state(config["data_dir"], state)
     scan_events.extend(host_events)
+
+    from . import agent as agent_mod, tlsmon
+
+    try:
+        tls_events, _tls_results = tlsmon.check_devices(config, snapshot_dict)
+        scan_events.extend(tls_events)
+    except Exception as exc:
+        print("tls check failed: %s" % exc, file=sys.stderr)
+    try:
+        agent_events, agent_health = agent_mod.agent_health(config)
+        scan_events.extend(agent_events)
+        agent_mod.write_agent_metrics(config, agent_health)
+    except Exception as exc:
+        print("agent health check failed: %s" % exc, file=sys.stderr)
 
     log_path = data_file(config, changelog.LOG_FILENAME)
     if not args.no_log and scan_events:
@@ -296,6 +323,34 @@ def cmd_sniff(args, config):
     return 0
 
 
+def cmd_snmp(args, config):
+    from . import snmp as snmp_mod
+
+    stats, events = snmp_mod.poll_all(config)
+    print("snmp poll: %d device(s) polled, %d event(s)" % (stats.get("polled", 0), len(events)))
+    for event in events:
+        device = event.get("device") or {}
+        print("  - %-8s %-22s %s %s" % (
+            event.get("severity"), event.get("event"), device.get("key"),
+            json.dumps(event.get("details") or {}, sort_keys=True)))
+    return 0
+
+
+def cmd_flow(args, config):
+    from . import flow as flow_mod
+
+    windows = flow_mod.run_collector(config, duration_seconds=args.duration)
+    print("flow collector finished: %d window(s) flushed" % windows)
+    return 0
+
+
+def cmd_agent(args, config):
+    from . import agent as agent_mod
+
+    agent_mod.run(config)
+    return 0
+
+
 COMMANDS = {
     "scan": cmd_scan,
     "diff": cmd_diff,
@@ -304,6 +359,9 @@ COMMANDS = {
     "report": cmd_report,
     "serve": cmd_serve,
     "sniff": cmd_sniff,
+    "snmp": cmd_snmp,
+    "flow": cmd_flow,
+    "agent": cmd_agent,
 }
 
 

@@ -244,6 +244,75 @@ r6 = [
 ]
 panels.append(row(pid := pid + 1, "DNS & DHCP Security", 32, r6))
 
+# Row 7 - Infrastructure & Agents
+r7 = [
+    panel(pid := pid + 1, "stat", "SNMP devices polled", 0, 33, 6, 4,
+          [target("netwatch_snmp_devices_polled", "A")], unit="short", desc="SNMP v2c targets that answered the last poll.",
+          options=stat_options()),
+    panel(pid := pid + 1, "timeseries", "SNMP device health score", 6, 33, 9, 4,
+          [target("netwatch_snmp_device_health", "A", "{{host}} ({{sys_name}})")], unit="short",
+          desc="0-100 proprietary health score per SNMP device (poll success, interface errors, discards, stale counters).",
+          fieldConfig={"min": 0, "max": 100}),
+    panel(pid := pid + 1, "timeseries", "Interface throughput (bps)", 15, 33, 9, 4,
+          [target("netwatch_snmp_interface_bps", "A", "{{host}} {{interface}} {{direction}}")], unit="bps",
+          desc="Per-interface in/out rate computed from ifInOctets/ifOutOctets deltas.",
+          fieldConfig={"min": 0}),
+    panel(pid := pid + 1, "timeseries", "NetFlow talkers under scan score", 0, 37, 8, 5,
+          [target("netwatch_flow_talker_score", "A", "{{src_ip}}")], unit="short",
+          desc="Proprietary per-talker scan score (distinct ports/hosts, single-packet and tiny flow share). High = port-scanner-like export pattern.",
+          fieldConfig={"min": 0, "max": 100}),
+    panel(pid := pid + 1, "stat", "Agents registered", 8, 37, 4, 5,
+          [target("netwatch_agents_total", "A")], unit="short", desc="Host agents registered with netwatch serve.",
+          options=stat_options()),
+    panel(pid := pid + 1, "stat", "Agents down", 12, 37, 4, 5,
+          [target("netwatch_agents_down", "A")], unit="short", desc="Agents silent past down_after_misses x interval.",
+          options=stat_options(),
+          fieldConfig={"thresholds": {"mode": "absolute", "steps": [
+              {"color": "green", "value": None}, {"color": "red", "value": 1}]}}),
+    panel(pid := pid + 1, "timeseries", "Agent CPU %", 16, 37, 4, 5,
+          [target("netwatch_agent_cpu_percent", "A", "{{agent}}")], unit="percent",
+          fieldConfig={"min": 0, "max": 100}),
+    panel(pid := pid + 1, "timeseries", "Agent memory / disk %", 20, 37, 4, 5,
+          [target("netwatch_agent_memory_percent", "A", "mem {{agent}}"),
+           target("netwatch_agent_disk_percent", "B", "disk {{agent}}")], unit="percent",
+          fieldConfig={"min": 0, "max": 100}),
+]
+panels.append(row(pid := pid + 1, "Infrastructure & Agents", 40, r7))
+
+# Row 8 - Threat Detection
+red_only = [
+    event_color_override("port_scan_suspected", "red"),
+    event_color_override("syn_flood_suspected", "red"),
+    event_color_override("aggressive_probe_suspected", "red"),
+    event_color_override("flow_port_scan_suspected", "red"),
+    event_color_override("icmp_sweep_suspected", "orange"),
+    event_color_override("tls_cert_expired", "orange"),
+    event_color_override("tls_cert_expiring", "yellow"),
+    event_color_override("tls_cert_changed", "orange"),
+    event_color_override("agent_down", "orange"),
+]
+r8 = [
+    panel(pid := pid + 1, "timeseries", "Security events by type", 0, 41, 12, 6,
+          [target("sum by (type) (netwatch_events{type=~\"port_scan_suspected|syn_flood_suspected|aggressive_probe_suspected|icmp_sweep_suspected|flow_port_scan_suspected|dns_tunnel_suspected\"})", "A", "{{type}}")],
+          unit="short", desc="Threat events detected by the sniff-based ThreatMonitor, NetFlow talker scoring and DNS-tunnel heuristics.",
+          overrides=red_only),
+    panel(pid := pid + 1, "stat", "Tracked threat sources", 12, 41, 5, 6,
+          [target("netwatch_sec_tracked_sources", "A")], unit="short",
+          desc="Source IPs currently tracked by the passive threat monitor window.", options=stat_options()),
+    panel(pid := pid + 1, "table", "Threat & TLS events (latest)", 17, 41, 7, 6,
+          [{
+              "datasource": INF,
+              "queryType": "json",
+              "source": "url",
+              "url": "http://127.0.0.1:9876/events.json",
+              "format": "table",
+              "root_selector": "",
+              "refId": "A",
+          }],
+          desc="Latest events; filter Event = port_scan_suspected, syn_flood_suspected, aggressive_probe_suspected, icmp_sweep_suspected, tls_cert_*, agent_down."),
+]
+panels.append(row(pid := pid + 1, "Threat Detection", 47, r8))
+
 dashboard = {
     "uid": "netwatch-change",
     "title": "NetWatch - Network Change Monitor",

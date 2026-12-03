@@ -25,7 +25,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from . import changelog, otel
+from . import changelog, otel, secmon
 from .baseline import atomic_write_json
 
 ETH_P_ALL = 0x0003
@@ -182,6 +182,7 @@ class DNSDHCPMonitor:
         self.tunnel_cfg.update(cfg.get("dns_tunnel") or {})
         self.data_dir = config["data_dir"]
         os.makedirs(self.data_dir, exist_ok=True)
+        self.threat = secmon.ThreatMonitor(config)
         self.reset_window()
         self.clients = self._load_json("dhcp_leases.json", {})
         self.rogue_seen = set()
@@ -214,13 +215,24 @@ class DNSDHCPMonitor:
             return
         src_ip = socket.inet_ntoa(ip[12:16])
         dst_ip = socket.inet_ntoa(ip[16:20])
+        src_mac = ":".join("%02x" % b for b in frame[6:12])
+        proto = ip[9]
         udp = ip[ihl:]
         sport, dport = struct.unpack(">HH", udp[:4])
         payload = udp[8:]
-        if 53 in (sport, dport):
-            self._handle_dns(payload, src_ip, dst_ip)
-        elif 67 in (sport, dport) or 68 in (sport, dport):
-            self._handle_dhcp(payload, src_ip, dst_ip)
+        if proto == 6:
+            if len(udp) >= 14:
+                tcp_flags = udp[13]
+                self.threat.handle_tcp(src_ip, dst_ip, sport, dport, tcp_flags, mac=src_mac)
+        elif proto == 1:
+            if len(payload) >= 1:
+                self.threat.handle_icmp(src_ip, dst_ip, payload[0], mac=src_mac)
+        elif proto == 17:
+            self.threat.handle_udp(src_ip, dst_ip, dport, mac=src_mac)
+            if 53 in (sport, dport):
+                self._handle_dns(payload, src_ip, dst_ip)
+            elif 67 in (sport, dport) or 68 in (sport, dport):
+                self._handle_dhcp(payload, src_ip, dst_ip)
 
     def _handle_dns(self, payload, src_ip, dst_ip):
         message = parse_dns(payload)
@@ -313,10 +325,12 @@ class DNSDHCPMonitor:
         }
 
     def evaluate(self, flush=False):
-        """Evaluate tunnel scores; returns (events, window_stats). Flush ends window."""
+        """Evaluate tunnel + threat scores; returns (events, window_stats)."""
         now = time.time()
         events = list(self._pending)
         self._pending = []
+        threat_events, threat_stats = self.threat.evaluate(flush=flush)
+        events.extend(threat_events)
         min_queries = self.tunnel_cfg["min_queries"]
         suspected = []
         for client, stats in self.dns_clients.items():
@@ -373,6 +387,7 @@ class DNSDHCPMonitor:
             "window_seconds": self.window_seconds,
             "dns": dict(self.dns_totals, nxdomain_ratio=round(nxdomain_ratio, 3)),
             "dhcp": dict(self.dhcp_totals, clients=len(self.clients)),
+            "threat": threat_stats,
             "dns_clients": {
                 ip: {
                     "queries": s["queries"],
@@ -415,6 +430,21 @@ class DNSDHCPMonitor:
     def persist(self, stats):
         atomic_write_json(os.path.join(self.data_dir, "dns.json"), stats)
         atomic_write_json(os.path.join(self.data_dir, "dhcp_leases.json"), self.clients)
+
+    def write_sec_metrics(self, stats):
+        path = os.path.join(self.data_dir, (self.config.get("sniff", {}) or {}).get("sec_metrics_path", "netwatch_sec.prom"))
+        threat = stats.get("threat", {})
+        lines = [
+            "# HELP netwatch_sec_suspects Sources flagged by the threat score.",
+            "# TYPE netwatch_sec_suspects gauge",
+            "netwatch_sec_suspects %d" % len(threat.get("suspects", [])),
+            "# HELP netwatch_sec_tracked_sources Sources observed in the last window.",
+            "# TYPE netwatch_sec_tracked_sources gauge",
+            "netwatch_sec_tracked_sources %d" % len(threat.get("sources", {})),
+        ]
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        return path
 
     def commit_events(self, events, scan_id):
         created = []
@@ -486,6 +516,7 @@ def run_sniffer(config, duration_seconds=None, source=None, quiet=False):
             if time.time() - monitor.window_started >= window:
                 events, stats = monitor.evaluate(flush=True)
                 monitor.persist(stats)
+                monitor.write_sec_metrics(stats)
                 write_dns_metrics(config, stats)
                 monitor.commit_events(events, "sniff-%s" % utc_now_iso().replace(":", "").replace("-", ""))
                 windows += 1
@@ -497,6 +528,7 @@ def run_sniffer(config, duration_seconds=None, source=None, quiet=False):
         events, stats = monitor.evaluate(flush=True)
         if not windows or stats["dns"]["queries"] or stats["dhcp"]["acks"] or events:
             monitor.persist(stats)
+            monitor.write_sec_metrics(stats)
             write_dns_metrics(config, stats)
             monitor.commit_events(events, "sniff-%s" % utc_now_iso().replace(":", "").replace("-", ""))
         source.close()

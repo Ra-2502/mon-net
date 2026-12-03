@@ -1,9 +1,11 @@
 # NetWatch — network change monitoring
 
 NetWatch watches a LAN for **changes**: new devices, devices disappearing, IP changes,
-ports opening/closing, and services changing on the same port. It is intentionally
-small: Python 3.9+ standard library only, with [nmap](https://nmap.org/) as the one
-external binary.
+ports opening/closing, and services changing on the same port. On top of that it does
+network device monitoring (SNMP), NetFlow collection, passive threat detection (port
+scans, SYN floods, aggressive probes, DNS tunneling), TLS certificate/JA3 tracking,
+and agent-based host monitoring — all with Python 3.9+ standard library only and
+[nmap](https://nmap.org/) as the one external binary.
 
 Core loop:
 
@@ -67,6 +69,9 @@ Once a baseline exists, subsequent `netwatch scan` runs diff against it and log 
 | `netwatch report` | Regenerate `data/report.md` from the latest snapshot |
 | `netwatch serve` | Serve `events.json`, `changelog.json`, `latest.json`, `dns.json` on 127.0.0.1:9876 |
 | `netwatch sniff [--interface IF] [--duration S]` | Passive DNS/DHCP monitor with DNS-tunneling detection (Linux, root) |
+| `netwatch snmp` | Poll SNMP v2c devices: health score, interface rates, up/down events |
+| `netwatch flow [--duration S]` | Collect NetFlow v5 on UDP/2055 and score talkers for scan patterns |
+| `netwatch-agent` | Host agent: reports CPU/memory/disk/load to `netwatch serve` (token-authenticated) |
 
 ## Data layout (`data/`, git-ignored)
 
@@ -83,6 +88,12 @@ Once a baseline exists, subsequent `netwatch scan` runs diff against it and log 
 | `data/dns.json` | DNS/DHCP stats from the last sniff window (served by `netwatch serve`) |
 | `data/netwatch_dns.prom` | DNS/DHCP Prometheus metrics from the sniffer |
 | `data/dhcp_leases.json` | MAC → IP/hostname/server map learned from DHCP |
+| `data/netwatch_sec.prom` | Threat-monitor metrics (`netwatch_sec_suspects`, `netwatch_sec_tracked_sources`) |
+| `data/snmp.json`, `data/snmp_state.json` | Last SNMP poll per device + state used for rate deltas and up/down logic |
+| `data/netwatch_snmp.prom` | SNMP metrics: device health score, interface bps, devices polled |
+| `data/flow.json`, `data/netwatch_flow.prom` | NetFlow window stats, top talkers, per-talker scan scores |
+| `data/tls.json`, `data/tls_certs.json`, `data/tls_fp.json` | Certificate observations/state and known JA3 fingerprints |
+| `data/agents.json`, `data/netwatch_agents.prom` | Registered host agents and their gauges |
 
 All JSON writes are atomic (`tempfile` + `os.replace`), so a crash mid-scan never
 corrupts the baseline or the log.
@@ -103,6 +114,22 @@ corrupts the baseline or the log.
 | `dns_nxdomain_surge` | medium | NXDOMAIN share of DNS responses above threshold |
 | `dhcp_rogue_server` | high | DHCP OFFER/ACK from a server not in `sniff.allowed_dhcp_servers` |
 | `dhcp_new_client` | low | MAC seen in DHCP DISCOVER/REQUEST for the first time |
+| `port_scan_suspected` | high | Source hit the passive threat score (sniffed TCP/UDP/ICMP) |
+| `syn_flood_suspected` | high | >= `sniff.sec.syn_flood_packets` SYNs to one host:port with no handshake |
+| `aggressive_probe_suspected` | high | Xmas/FIN/null/ACK/SYN-FIN probe packets above `sniff.sec.probe_packets` |
+| `icmp_sweep_suspected` | medium | Echo requests to >= `sniff.sec.icmp_sweep_hosts` distinct hosts |
+| `flow_port_scan_suspected` | high | NetFlow talker matched the flow scan score (>= `flow.thresholds.scan_points`) |
+| `flow_volume_spike` | medium | Window octets > `volume_spike_factor` × mean of previous windows |
+| `flow_new_exporter` | low | NetFlow exporter seen for the first time |
+| `snmp_device_down` | medium | SNMP target stopped answering |
+| `snmp_device_recovered` | low | SNMP target answering again |
+| `tls_cert_expired` | high | Certificate on a scanned device with 443 open is past `notAfter` |
+| `tls_cert_expiring` | medium | Certificate expires within `tls.cert_warning_days` (default 30) |
+| `tls_cert_changed` | medium | Certificate SHA-256 differs from the last observation (rotation) |
+| `tls_new_fingerprint` | low | JA3 client fingerprint never seen before (from sniffed TLS handshakes) |
+| `agent_registered` | low | Host agent reported for the first time |
+| `agent_down` | medium | Agent silent for > `agent.down_after_misses` × `agent.interval_seconds` |
+| `agent_recovered` | low | Previously-silent agent reported again |
 
 Change-log entries look like:
 
@@ -135,7 +162,7 @@ Importing the dashboard:
 2. Start `netwatch serve` (loopback-only on `127.0.0.1:9876`; keep it on the same host as Grafana, or tunnel — it deliberately never binds a public interface).
 3. Grafana → Dashboards → Import → `grafana/netwatch-dashboard.json`, select your Prometheus and Infinity datasources for the `DS_PROMETHEUS` / `DS_INFINITY` variables.
 
-Dashboard rows: **Status Summary** (devices, ports, unresolved, scan age, devices-by-type), **Change Detection** (events by type with red/orange/yellow severities, drift %, baseline age, unresolved > 24h), **Network Health** (blackbox-exporter latency/probe success + DHCP pool gauge — *placeholder queries, adapt to your exporter*), **Traffic & Security** (bandwidth, top talkers, port-scan counter — *placeholders*), **Change Log** (Infinity tables reading `http://127.0.0.1:9876/events.json` and `/changelog.json`).
+Dashboard rows: **Status Summary** (devices, ports, unresolved, scan age, devices-by-type), **Change Detection** (events by type with red/orange/yellow severities, drift %, baseline age, unresolved > 24h), **Network Health** (blackbox-exporter latency/probe success + DHCP pool gauge — *placeholder queries, adapt to your exporter*), **Traffic & Security** (bandwidth, top talkers, port-scan counter — *placeholders*), **Change Log** (Infinity tables reading `http://127.0.0.1:9876/events.json` and `/changelog.json`), **DNS & DHCP Security** (DNS tunnel score, per-client DNS stats, tunnel suspects), **Infrastructure & Agents** (SNMP health scores and interface bps, NetFlow talker scores, agent up/down + CPU/memory/disk gauges), **Threat Detection** (security events by type, tracked threat sources, threat/TLS event table).
 
 ## DNS & DHCP monitoring (`netwatch sniff`)
 
@@ -206,6 +233,128 @@ corporate collector later (use `headers` for ingestion auth).
 Exports are fail-quiet: an unreachable collector logs one stderr warning and
 monitoring continues.
 
+## Network device monitoring (`netwatch snmp`)
+
+Polls SNMP v2c devices (routers, switches, firewalls, printers) with a
+dependency-free BER/ASN.1 client — no net-snmp binaries needed:
+
+```json
+"snmp": {
+  "targets": [{"host": "192.168.1.1", "community": "public"}],
+  "timeout_seconds": 2.0, "retries": 1, "port": 161
+}
+```
+
+Each poll reads `sysDescr`/`sysName`/`sysUpTime` and walks the `ifTable`
+(interface descriptions, speed, operational status, errors, discards, octet
+counters). Octet deltas between polls become in/out bps rates.
+
+**Proprietary device health score (0–100):** starts at 100; −40 if no
+interface is operationally up, −30 when the interface error ratio exceeds 1%.
+(−15 above 0.1%), −20 when `sysUpTime` freezes between polls (device rebooted
+silently or the SNMP agent wedged), 0 when the poll fails. Score and per-
+interface rates land in `data/netwatch_snmp.prom`; poll failures emit
+`snmp_device_down` (medium) and recovery emits `snmp_device_recovered` (low).
+
+Use read-only SNMP communities and prefer ACL-limited ones; SNMPv2c is
+plaintext on the wire — keep it inside the management VLAN.
+
+## NetFlow collection (`netwatch flow`)
+
+A UDP/2055 NetFlow v5 collector. Point your router/switch export at it:
+
+```json
+"flow": {
+  "listen_host": "127.0.0.1", "port": 2055, "window_seconds": 300,
+  "thresholds": {"scan_distinct_ports": 30, "scan_points": 60,
+                 "distinct_hosts": 25, "volume_spike_factor": 5.0, "min_windows": 3}
+}
+```
+
+**Proprietary per-talker scan score (0–100)**, evaluated every window:
+
+| Signal | Points |
+| --- | --- |
+| ≥ `scan_distinct_ports` distinct destination ports | +30 |
+| ≥ `distinct_hosts` distinct destination hosts | +20 |
+| ≥ 10 flows with < 1.3 packets/flow (single-packet flows) | +20 |
+| ≥ 10 flows with < 80 bytes/flow (tiny flows) | +15 |
+
+Score ≥ `scan_points` emits `flow_port_scan_suspected` (high) with the reasons
+and sampled ports. Windows also emit `flow_volume_spike` (medium) when traffic
+exceeds `volume_spike_factor` × the mean of previous windows, and
+`flow_new_exporter` (low) for unseen exporters. `netwatch flow` needs no root:
+only the UDP listen port. If you run it on a privileged port (<1024), use
+`systemd` socket activation or a firewall redirect instead of running as root.
+
+## Threat detection (passive, inside `netwatch sniff`)
+
+The sniffer's `ThreatMonitor` scores every source IP per window from sniffed
+TCP flags, UDP, and ICMP:
+
+| Signal | Points | Event (severity) |
+| --- | --- | --- |
+| ≥ `scan_distinct_ports` distinct dst ports | +30 | `port_scan_suspected` (high) |
+| ≥ 10 SYNs with zero SYN-ACKs back | +25 | `port_scan_suspected` (high) |
+| ≥ `scan_distinct_hosts` distinct dst hosts | +15 | `port_scan_suspected` (high) |
+| ≥ `probe_packets` Xmas/FIN/null/ACK/SYN-FIN probes | +20 | `aggressive_probe_suspected` (high) |
+| ≥ `syn_flood_packets` SYNs to one host:port | — | `syn_flood_suspected` (high) |
+| Echo requests to ≥ `icmp_sweep_hosts` hosts | — | `icmp_sweep_suspected` (medium) |
+
+Scores ≥ `sniff.sec.min_score` (default 60) fire with named reasons and raw
+counts. Legitimate traffic (SYN + SYN-ACK handshakes) contributes nothing.
+All thresholds live under `sniff.sec` — lower `syn_flood_packets` on small
+links, raise `scan_distinct_ports` on busy NAT gateways. Detection is passive:
+it sees only traffic crossing the sniffed interface, and switched networks
+limit unicast visibility (mirrored/span ports give full coverage).
+
+## TLS monitoring (`netwatch tls-*` via `netwatch scan`)
+
+Two layers, both without intercepting traffic:
+
+- **Certificates (scan-driven):** every device with TCP/443 open is probed;
+  expiry (`tls_cert_expired` high, `tls_cert_expiring` medium within
+  `tls.cert_warning_days`) and rotation (`tls_cert_changed` medium, SHA-256 of
+  the DER differs from last time) are recorded in `data/tls.json`.
+- **JA3 fingerprints (passive, from the sniffer):** TLS ClientHello messages
+  crossing the sniffed interface are hashed into JA3 MD5 fingerprints; unknown
+  ones emit `tls_new_fingerprint` (low). A stable fleet has a small fingerprint
+  set — new JA3 values are a cheap beacon/malware indicator.
+
+**Scope honesty:** this is *not* SSL inspection — nothing is decrypted. You get
+metadata (certificates, handshake fingerprints), which catches expiry,
+rotation, and known-bad client fingerprints without breaking privacy or
+breaking TLS 1.3. Full decryption requires a MITM proxy with a deployed root
+CA (mitmproxy / Palo Alto / Fortinet style) — out of scope by design.
+
+## Agent-based infrastructure monitoring (`netwatch-agent`)
+
+A stdlib-only host agent for servers/VMs (Linux `/proc` today; run it
+anywhere Python 3.9+ runs):
+
+```bash
+netwatch-agent   # reads config.json: agent.endpoint, agent.token, agent.interval_seconds
+```
+
+It POSTs CPU %, memory %, disk %, load, and uptime to `netwatch serve` at
+`/agent/ingest` every `interval_seconds` (default 60), authenticated with
+`X-NetWatch-Token` (set `agent.token` — **change the default `change-me`**).
+The server is loopback-only; agents on other hosts reach it over an SSH tunnel
+or a reverse proxy that you put auth in front of.
+
+**Proprietary agent staleness:** an agent silent for more than
+`down_after_misses` × `interval_seconds` emits `agent_down` (medium); first-
+sight agents emit `agent_registered` (low) and returns emit
+`agent_recovered` (low). Gauges (`netwatch_agent_cpu_percent`,
+`netwatch_agent_memory_percent`, `netwatch_agent_disk_percent`, load) are
+written to `data/netwatch_agents.prom` per agent.
+
+**Windows/WMI scope:** WMI is a documented non-goal — the DCOM/RPC remoting
+stack cannot be implemented sanely with stdlib-only constraints. For Windows
+hosts, run `netwatch-agent` under WSL, or expose Windows counters via SNMP and
+add the host to `snmp.targets`, or scrape them with a Windows exporter into
+Prometheus alongside netwatch.
+
 ## Scheduling
 
 ### systemd timer (every 6 hours, persistent)
@@ -241,6 +390,10 @@ after downtime).
   each append.
 - **Type overrides**: pin known devices with `device_type_overrides` by MAC to keep the
   report readable.
+- **Threat thresholds**: `sniff.sec.*` and `flow.thresholds.*` are the false-positive
+  levers. Start with defaults, review the change log for a week, then tighten. A busy
+  NAT gateway or a vulnerability scanner on your network *will* trip scan detection —
+  authorize those events with a note or raise the thresholds.
 
 ## Design principles
 

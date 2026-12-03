@@ -12,6 +12,7 @@ license = { text = "MIT" }
 
 [project.scripts]
 netwatch = "netwatch.cli:main"
+netwatch-agent = "netwatch.agent:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]
